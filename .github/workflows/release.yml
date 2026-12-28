@@ -1,0 +1,93 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest,  name: linux-x86_64 }
+          - { os: macos-latest,   name: macos-arm64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Tag matches VERSION and sty
+        shell: bash
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME != VERSION $v"; exit 1; }
+          grep -q "\[[0-9/]* v$v " tex/tikzpp.sty || { echo "tex/tikzpp.sty version != $v"; exit 1; }
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: ./build.sh
+      - name: MinGW (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: cmd //c build.bat
+      - name: Test
+        shell: bash
+        env:
+          TPBIN: ${{ github.workspace }}/tex/tikzpp
+        run: |
+          for t in t_lang t_err t_new; do python tests/$t.py; done
+      - name: Package
+        shell: bash
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          d="tikzpp-$v-${{ matrix.name }}"
+          mkdir "$d"
+          cp tex/tikzpp.sty tex/tikzpp.lua README.md LICENSE "$d"/
+          for f in tex/tikzpp tex/tikzpp.exe tex/tikzpp_core.so tex/tikzpp_core.dll; do
+            [ -f "$f" ] && cp "$f" "$d"/
+          done
+          python -m zipfile -c "$d.zip" "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.name }}
+          path: tikzpp-*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: dist
+      - run: ./build.sh
+      - name: TeX Live
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends texlive-luatex texlive-latex-recommended texlive-fonts-recommended
+      - name: Compile demo
+        continue-on-error: true
+        working-directory: examples
+        env:
+          TEXINPUTS: "../tex//:"
+        run: lualatex --shell-escape -interaction=nonstopmode -halt-on-error demo.tex && cp demo.pdf ../dist/demo.pdf
+      - name: Release notes from CHANGELOG
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          awk -v v="$v" '/^## \[/ { p = index($0, "[" v "]") > 0; next } p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "TikZ++ $v" > notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "TikZ++ ${GITHUB_REF_NAME#v}" --notes-file notes.md

@@ -1,0 +1,109 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{tikzpp}          % level-1 compression; [compact] = level 9, [uncompressed] = level 0
+\setlength{\parindent}{0pt}\setlength{\parskip}{6pt}
+\begin{document}
+\section*{TikZ++ demo}
+Compile with \texttt{lualatex --shell-escape demo.tex}.\par
+
+\subsection*{Values from LaTeX, procedures, include}
+\tikzppset{n=7, title=Hello}
+\begin{tikzpp}
+include "style.fd"
+size 12 3.2
+default n = 4                                   // \tikzppset{n=7} wins
+tag((1.2,2.4), "#{title}")
+repeat i = 0..n-1 {
+  circle (1+i*1.6, 1) 0.5 fill=hsv(i/n,0.55,0.95)
+  if i > 0 { arrow((1+(i-1)*1.6+0.5,1), (1+i*1.6-0.5,1)) }
+}
+text (6, 0.1) "n = #{n}, line width = #{linewidth:.1f} cm"
+print "drew #{n} circles"
+\end{tikzpp}
+
+\subsection*{Nodes and connectors}
+\begin{tikzpp}
+node S (0,0) "Start" rounded fill=gray!15
+node R right of S "Read input" dist=0.9
+node D right of R "valid?" diamond fill=yellow!30 dist=0.9
+node P above right of D "Process" fill=blue!10 dist=0.7
+node E below right of D "Report error" fill=red!12 dist=0.7
+node F right of P "Done" circle dist=0.9
+line S -> R
+line R -> D
+line D -> P label="yes" above
+line D -> E label="no" below
+line P -> F
+line E -> F bend=-25
+line F.south (F.x,-1.7) (S.x,-1.7) S.south ->
+\end{tikzpp}
+
+\subsection*{Charts}
+\begin{tikzpp}
+let xs = csv("data.csv", "x")
+let ys = csv("data.csv", "y")
+let es = csv("data.csv", "err")
+chart (0,0) 7.2 4 xlabel="$t$" ylabel="signal" title="Data from a csv file" grid {
+  errbars xs ys es
+  scatter xs ys label="measured" marksize=1.8
+  fn 3*exp(-x/4)*cos(x) from 0 to 10 label="model"
+  hline 0
+}
+\end{tikzpp}\hfill
+\begin{tikzpp}
+let kinds = ["alpha","beta","gamma","delta"]
+chart (0,0) 6 4 ylabel="count" cats=kinds {
+  bars [3,5,2,6] label="2025"
+  bars [4,2,5,3] label="2026"
+}
+\end{tikzpp}
+
+\begin{tikzpp}
+seed 4
+let h = [rand()+rand()+rand()+rand() for i in 0..9999]
+chart (0,0) 6 3.6 xlabel="sum of four" ylabel="count" title="Histogram" { hist h bins=26 label="10\,000 samples" }
+\end{tikzpp}\hfill
+\begin{tikzpp}
+let n = linspace(1, 1000, 60)
+chart (0,0) 6 3.6 xlog ylog xlabel="$n$" ylabel="steps" grid {
+  series n [x*x for x in n] label="$n^2$"
+  series n [x*log(x) for x in n] label="$n\log n$"
+  series n [x for x in n] label="$n$"
+}
+\end{tikzpp}
+
+\subsection*{Many shapes, small file}
+\begin{tikzpp}
+seed 9
+size 15 4
+repeat i = 0..4999 { circle (rand()*15, rand()*4) 0.07 color=none fill=hsv(rand()*0.15+0.55, 0.7, 0.95) }
+rect (3.2,1.55) (11.8,2.45) fill=white color=none opacity=0.85
+text (7.5, 2) "5000 circles = 1 form + 5000 short calls" font="\large\bfseries"
+\end{tikzpp}
+
+\subsection*{Heatmaps and fractals}
+\begin{tikzpp}
+size 6 4
+image (0,0) (6,4) 900 600 mandelbrot iter=300 cmap=turbo xlim=-2.1..0.7 ylim=-1.2..1.2
+\end{tikzpp}\hfill
+\begin{tikzpp}
+size 6 4
+image (0,0) (6,4) 300 200 sin(3*x)*cos(2*y)+0.3*sin(9*x*y) cmap=magma
+\end{tikzpp}
+
+\subsection*{3D}
+\begin{tikzpp}
+size 6.5 5
+camera az=40 el=28 scale=0.55 at=(3.3,2.2)
+surface sin(sqrt(x*x+y*y)*2)*exp(-0.08*(x*x+y*y)) x=-4..4 y=-4..4 n=44 cmap=viridis
+axes3 -4.5 4.5 -4.5 4.5 -1.2 1.4
+\end{tikzpp}\hfill
+\begin{tikzpp}
+size 5.5 5
+camera az=30 el=22 persp=14 scale=0.9 at=(2.8,2.2)
+solid sphere (0,0,0) 1 fill=orange!60
+solid cube (2.3,0,-0.4) 1.2 fill=blue!40
+solid cone (-2.2,0.4,-1) 0.8 1.8 fill=green!50!black!40
+\end{tikzpp}
+\tikzppinfo
+\end{document}

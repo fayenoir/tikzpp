@@ -1,0 +1,15 @@
+// style.fd - shared definitions, used with: include "style.fd"
+style soft = color=gray fill=gray!10 lw=0.6
+style hot  = color=red!70!black fill=red!15 lw=0.8
+
+// an arrow with a dot at the tip
+proc arrow(a, b) {
+  line a b ->
+  dot b r=1.6
+}
+
+// a labelled box
+proc tag(p, s, w=2.2, h=0.8) {
+  rect (p.x - w/2, p.y - h/2) (p.x + w/2, p.y + h/2) r=0.12 soft
+  text p s
+}

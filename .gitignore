@@ -1,0 +1,20 @@
+# built engine (CI builds these; releases carry them)
+/tex/tikzpp
+/tex/tikzpp.exe
+/tex/tikzpp_core.*
+/build/
+/dist/
+
+# generated
+tikzpp-cache/
+examples/*.pdf
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+__pycache__/
+*.pyc
+*.o

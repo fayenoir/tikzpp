@@ -1,0 +1,58 @@
+%% tikzpp.sty -- TikZ++: fast vector graphics for LuaLaTeX with a C++ engine
+%%
+%% \usepackage{tikzpp}                    PDF compression level 1 (the default)
+%% \usepackage[default]{tikzpp}           same
+%% \usepackage[compact]{tikzpp}           level 9: smallest file, slowest
+%% \usepackage[uncompressed]{tikzpp}      level 0: no compression, fastest
+%% other options: nocache  noforms  exe  cachedir=<folder>
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{tikzpp}[2026/12/26 v0.3.0 TikZ++: fast vector graphics with a C++ engine (LuaLaTeX)]
+
+\ifx\directlua\undefined
+  \PackageError{tikzpp}{TikZ++ needs LuaLaTeX}{Compile this document with lualatex.}
+  \expandafter\endinput
+\fi
+
+\RequirePackage{xcolor}
+
+\newbox\tikzpp@box
+\newbox\tikzpp@fbox
+\def\tikzpp@tmp{}
+\def\tikzpp@idx{}
+\def\tikzpp@vars{}
+
+\directlua{
+  tikzpp_boxnum  = \number\tikzpp@box
+  tikzpp_fboxnum = \number\tikzpp@fbox
+  tikzpp_path = kpse.find_file('tikzpp.lua', 'tex') or kpse.find_file('tikzpp.lua', 'lua') or 'tikzpp.lua'
+  dofile(tikzpp_path)
+}
+
+\DeclareOption{default}{\pdfvariable compresslevel=1 }
+\DeclareOption{compact}{\pdfvariable compresslevel=9 }
+\DeclareOption{uncompressed}{\pdfvariable compresslevel=0 }
+\DeclareOption{nocache}{\directlua{tikzpp.opt.cache = false}}
+\DeclareOption{noforms}{\directlua{tikzpp.opt.forms = false}}
+\DeclareOption{exe}{\directlua{tikzpp.opt.engine = "exe"}}
+\DeclareOption{stats}{\AtEndDocument{\directlua{tikzpp.report()}}}
+\DeclareOption*{\directlua{tikzpp.option([==[\detokenize\expandafter{\CurrentOption}]==])}}
+\ExecuteOptions{default}
+\ProcessOptions\relax
+
+%% values for drawings:  \tikzppset{n=5, w=\textwidth, title=Results}
+\newcommand\tikzppset[1]{\edef\tikzpp@vars{\tikzpp@vars,\unexpanded{#1}}}
+\let\tppset\tikzppset
+\let\fdset\tikzppset   % name used by the first versions
+
+%% \begin{tikzpp}[n=5, baseline=0.2]  ...drawing...  \end{tikzpp}
+\newenvironment{tikzpp}
+  {\directlua{tikzpp.begin()}\@ifnextchar[\tikzpp@opts{}}
+  {\leavevmode\directlua{tikzpp.flush()}}
+\def\tikzpp@opts[#1]{\directlua{tikzpp.options([==[\detokenize{#1}]==])}}
+
+%% \tikzppfile[n=5]{drawing.fd}
+\newcommand\tikzppfile[2][]{\leavevmode\directlua{tikzpp.drawfile([==[\detokenize{#2}]==], [==[\detokenize{#1}]==])}}
+
+\newcommand\tikzppinfo{\directlua{tikzpp.info()}}
+\newcommand\tikzppclearcache{\directlua{tikzpp.clearcache()}}
+\endinput

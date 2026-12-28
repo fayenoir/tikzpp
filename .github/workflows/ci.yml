@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: VERSION matches sty and README
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          grep -q "\[[0-9/]* v$v " tex/tikzpp.sty || { echo "tex/tikzpp.sty version != $v"; exit 1; }
+          grep -q "^# TikZ++ $v\$" README.md || { echo "README title version != $v"; exit 1; }
+          grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$v] entry"; exit 1; }
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: ./build.sh
+      - name: MinGW (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: cmd //c build.bat
+      - name: Test
+        shell: bash
+        env:
+          TPBIN: ${{ github.workspace }}/tex/tikzpp
+        run: |
+          for t in t_lang t_err t_new; do python tests/$t.py; done
+
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh
+      - name: TeX Live
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends texlive-luatex texlive-latex-recommended texlive-fonts-recommended
+      - name: Compile demo
+        working-directory: examples
+        env:
+          TEXINPUTS: "../tex//:"
+        run: lualatex --shell-escape -interaction=nonstopmode -halt-on-error demo.tex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-pdf
+          path: examples/demo.pdf
