@@ -1,7 +1,7 @@
 # TikZ++ 0.3.0
 
 Fast vector graphics for LuaLaTeX. A small C++ engine does the work; LuaTeX only places the result.
-Package file: `tikzpp.sty` (the `+` is not allowed in file names).
+Package file: `tikzpp.sty`.
 
 ## Install
 
