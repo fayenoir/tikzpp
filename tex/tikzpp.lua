@@ -11,7 +11,7 @@
 
 local tp = {}
 tikzpp = tp
-tp.version = "0.3.0"
+tp.version = "0.4.0"
 tp.opt = { cache = true, engine = "auto", forms = true, cachedir = "tikzpp-cache" }
 tp.boxnum = tikzpp_boxnum or 0
 tp.fboxnum = tikzpp_fboxnum or 0
@@ -21,11 +21,11 @@ local dir = here:match("^(.*)[/\\][^/\\]*$") or "."
 
 local core, backend = nil, nil
 local clock = os.clock
-local T = { engine = 0, typeset = 0, build = 0, parse = 0, cache = 0, draws = 0, hits = 0 }
+local T = { engine = 0, typeset = 0, build = 0, parse = 0, cache = 0, draws = 0, hits = 0, labhits = 0, labmiss = 0 }
 function tp.report()
   texio.write_nl("term and log", string.format(
-    "tikzpp: %d drawings (%d from cache) | engine %.0f ms, cache %.0f ms, parse %.0f ms, typesetting %.0f ms, box building %.0f ms",
-    T.draws, T.hits, T.engine * 1000, T.cache * 1000, T.parse * 1000, T.typeset * 1000, T.build * 1000))
+    "tikzpp: %d drawings (%d from cache) | engine %.0f ms, cache %.0f ms, parse %.0f ms, typesetting %.0f ms (%d labels typeset, %d reused), box building %.0f ms",
+    T.draws, T.hits, T.engine * 1000, T.cache * 1000, T.parse * 1000, T.typeset * 1000, T.labmiss, T.labhits, T.build * 1000))
 end
 local buf = {}
 local memcache = {}
@@ -46,6 +46,7 @@ end
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
 -- ------------------------------------------------------------------ backends
+local core_err = nil
 local function try_core()
   local ext = is_windows and "dll" or "so"
   for _, base in ipairs({ dir, "." }) do
@@ -53,13 +54,24 @@ local function try_core()
     local f = io.open(path, "rb")
     if f then
       f:close()
-      local open = package.loadlib(path, "luaopen_tikzpp_core")
+      local open, err = package.loadlib(path, "luaopen_tikzpp_core")
       if open then
         local ok, mod = pcall(open)
-        if ok and type(mod) == "table" and mod.render then return mod end
+        if ok and type(mod) == "table" and mod.render then
+          if mod.version and mod.version ~= tp.version then
+            core_err = path .. " is version " .. tostring(mod.version) .. " but tikzpp.lua is " .. tp.version
+          else
+            return mod
+          end
+        else
+          core_err = path .. ": " .. (ok and "it loaded, but this LuaTeX does not export the Lua C functions it needs" or tostring(mod))
+        end
+      else
+        core_err = path .. ": " .. tostring(err)
       end
     end
   end
+  core_err = core_err or ("tikzpp_core." .. ext .. " was not found next to tikzpp.lua")
 end
 
 local function find_exe()
@@ -80,6 +92,12 @@ local function pick_backend()
   end
   if tp.opt.engine ~= "exe" then core = try_core() end
   backend = core and "dll" or "exe"
+  if backend == "exe" and tp.opt.engine ~= "exe" then
+    -- the program starts a new process for every drawing: correct but several times slower
+    warn("the in-process engine library could not be loaded (" .. tostring(core_err) ..
+      "), so TikZ++ starts its program for every drawing; this is much slower. " ..
+      "Rebuild with build.bat / build.sh, or run \\tikzppinfo for details")
+  end
 end
 
 local function exe_render(req)
@@ -106,7 +124,7 @@ end
 function tp.info()
   pick_backend()
   texio.write_nl("term and log", "tikzpp " .. tp.version .. ": engine = "
-    .. (backend == "dll" and "shared library (in-process)" or "tikzpp program")
+    .. (backend == "dll" and "shared library (in-process)" or ("tikzpp program (library not loaded: " .. tostring(core_err) .. ")"))
     .. ", cache " .. (tp.opt.cache and "on" or "off")
     .. ", shape forms " .. (tp.opt.forms and "on" or "off"))
 end
@@ -202,7 +220,7 @@ local function split_keyvals(s)
   return out
 end
 
-local RESERVED_OPTS = { baseline = true, nocache = true }
+local RESERVED_OPTS = { baseline = true, nocache = true, alt = true, steps = true }
 local function collect_vars(optstr)
   local vars, order, popts = {}, {}, {}
   local function put(k, kind, v)
@@ -214,6 +232,10 @@ local function collect_vars(optstr)
   put("linewidth", "n", tostring(sp_to_cm(tex.dimen.linewidth)))
   put("columnwidth", "n", tostring(sp_to_cm(tex.dimen.columnwidth)))
   put("textheight", "n", tostring(sp_to_cm(tex.dimen.textheight)))
+  -- inside Beamer the drawing is typeset once per overlay: `slide` is the overlay number, so
+  -- `step 2 { ... }` (or `if slide >= 2`) shows things from the second overlay on
+  local okc, sl = pcall(function() return tex.count["beamer@slideinframe"] end)
+  if okc and type(sl) == "number" and sl > 0 then put("slide", "n", tostring(sl)) end
   local set = token.get_macro("tikzpp@vars") or ""
   for _, kv in ipairs(split_keyvals(set)) do
     local kind, v = eval_value(kv[2])
@@ -397,17 +419,98 @@ local function label_tex(L, width)
   return txt
 end
 
--- typeset one label into a box (memoised per drawing: the same text is typeset once)
-local function typeset(L, width, memo)
+-- typeset one label into a box. Boxes are cached for the whole document, keyed by the
+-- current TeX font and the label source, so a tick label such as $0.5$ is typeset once and
+-- shared by every drawing (the old cache lived for one drawing only).
+local doc_memo, doc_memo_n, DOC_MEMO_MAX = {}, 0, 6000
+
+-- PDF text string (UTF-16BE hex) for alternative text. Plain arithmetic only (no utf8 library, no bit operators),
+-- so it also loads on a LuaTeX built on Lua 5.2.
+local function pdf_text_string(s)
+  local out = { "<FEFF" }
+  local i, n = 1, #s
+  local function cont(k) return ((s:byte(k) or 128) % 64) end
+  while i <= n do
+    local b = s:byte(i)
+    local c, len
+    if b < 0x80 then c, len = b, 1
+    elseif b >= 0xF0 then c, len = (b % 8) * 262144 + cont(i + 1) * 4096 + cont(i + 2) * 64 + cont(i + 3), 4
+    elseif b >= 0xE0 then c, len = (b % 16) * 4096 + cont(i + 1) * 64 + cont(i + 2), 3
+    elseif b >= 0xC0 then c, len = (b % 32) * 64 + cont(i + 1), 2
+    else c, len = 0xFFFD, 1 end
+    i = i + len
+    if c >= 0x10000 then
+      c = c - 0x10000
+      out[#out + 1] = string.format("%04X%04X", 0xD800 + math.floor(c / 1024), 0xDC00 + c % 1024)
+    else
+      out[#out + 1] = string.format("%04X", c)
+    end
+  end
+  out[#out + 1] = ">"
+  return table.concat(out)
+end
+
+-- a picture label ("\1P<w>|<h>|<alt>|<file>", sizes in bp): the file is loaded by LuaTeX itself, so
+-- PNG transparency and 16-bit / true colour, JPEG and PDF pages all work
+local function picture_box(L)
+  local w, h, alt, file = L.text:match("^\1P([%d%.]+)|([%d%.]+)|(.-)|(.*)$")
+  if not file then return nil, "bad picture label" end
+  local path = kpse.find_file(file, "graphic/figure") or kpse.find_file(file) or file
+  if not lfs.attributes(path) then return nil, "cannot find the picture '" .. file .. "'" end
+  local spec = { filename = path, width = tex.sp(w .. "bp") }
+  if tonumber(h) > 0 then spec.height = tex.sp(h .. "bp") end
+  local ok, im = pcall(img.scan, spec)
+  if not ok or not im then return nil, "LuaTeX cannot read the picture '" .. file .. "' (" .. tostring(im) .. ")" end
+  local list = { img.node(im) }
+  if alt ~= "" then
+    local b = node.new("whatsit", "pdf_literal")
+    b.mode = 2
+    b.data = "/Figure <</Alt " .. pdf_text_string(alt) .. ">> BDC"
+    local e = node.new("whatsit", "pdf_literal")
+    e.mode = 2
+    e.data = "EMC"
+    list = { b, list[1], e }
+  end
+  for i = 1, #list - 1 do list[i].next = list[i + 1]; list[i + 1].prev = list[i] end
+  local hb = node.hpack(list[1])
+  return hb
+end
+
+local function typeset(L, width, _unused)
+  if L.text:sub(1, 2) == "\1P" then
+    local key = "\0pic\0" .. L.text
+    local hit = doc_memo[key]
+    if not hit then
+      local b, err = picture_box(L)
+      if not b then
+        tex.sprint("\\typeout{tikzpp: " .. tostring(err):gsub("[{}\\%%]", " ") .. "}")
+        b = node.hpack(node.new("kern"))
+      end
+      hit = { box = b, w = b.width / SP, h = b.height / SP, d = b.depth / SP }
+      doc_memo[key] = hit
+      doc_memo_n = doc_memo_n + 1
+    end
+    return node.copy(hit.box), hit
+  end
   local src = label_tex(L, width)
-  local hit = memo[src]
-  if hit then return node.copy(hit.box), hit end
+  local key = tostring(font.current()) .. "\0" .. src
+  local hit = doc_memo[key]
+  if hit then
+    T.labhits = T.labhits + 1
+    return node.copy(hit.box), hit
+  end
   local t0 = clock()
   tex.runtoks(function() tex.sprint("\\setbox" .. tp.boxnum .. "\\hbox{" .. src .. "}") end)
   local b = node.copy(tex.getbox(tp.boxnum))
   tex.setbox(tp.boxnum, nil)
   local entry = { box = b, w = b.width / SP, h = b.height / SP, d = b.depth / SP }
-  memo[src] = entry
+  if doc_memo_n >= DOC_MEMO_MAX then  -- keep memory bounded on enormous documents
+    for _, e in pairs(doc_memo) do node.flush_list(e.box) end
+    doc_memo, doc_memo_n = {}, 0
+  end
+  doc_memo[key] = entry
+  doc_memo_n = doc_memo_n + 1
+  T.labmiss = T.labmiss + 1
   T.typeset = T.typeset + (clock() - t0)
   return node.copy(b), entry
 end
@@ -516,9 +619,14 @@ end
 local function build(res, memo, popts)
   local W, H = res.w, res.h
   local items = {}
-  for i, L in ipairs(res.labels) do
-    local b, e = typeset(L, L.width > 0 and L.width or nil, memo)
-    items[i] = { box = b, w = e.w, h = e.h, d = e.d, L = L }
+  local alt = popts and popts.alt
+  for _, L in ipairs(res.labels) do
+    if L.text:sub(1, 2) == "\1A" then
+      alt = alt or L.text:sub(3)  -- the "alt" statement: alternative text for the whole drawing
+    else
+      local b, e = typeset(L, L.width > 0 and L.width or nil, memo)
+      items[#items + 1] = { box = b, w = e.w, h = e.h, d = e.d, L = L }
+    end
   end
   local sx, sy = 0, 0
   if res.auto and #items > 0 then
@@ -542,6 +650,12 @@ local function build(res, memo, popts)
     ops = string.format("q 1 0 0 1 %.2f %.2f cm\n%sQ\n", sx, sy, ops)
   end
   local children = { lit(ops) }
+  if alt and alt ~= "" then
+    local b = node.new("whatsit", "pdf_literal")
+    b.mode = 2
+    b.data = "/Figure <</Alt " .. pdf_text_string(alt) .. ">> BDC"
+    table.insert(children, 1, b)
+  end
   for _, it in ipairs(items) do
     local L, b = it.L, it.box
     local xsp, ysp = (L.x + sx) * SP, (L.y + sy) * SP
@@ -577,6 +691,12 @@ local function build(res, memo, popts)
       wrap.head = link({ k0, sv, sm, inner, rs })
     end
     children[#children + 1] = wrap
+  end
+  if alt and alt ~= "" then
+    local e = node.new("whatsit", "pdf_literal")
+    e.mode = 2
+    e.data = "EMC"
+    children[#children + 1] = e
   end
   local box = node.new("hlist")
   box.dir = "TLT"
@@ -691,11 +811,9 @@ local function draw(src, optstr)
     local eb = node.copy(tex.getbox(tp.boxnum))
     tex.setbox(tp.boxnum, nil)
     node.write(eb)
-    for _, e in pairs(memo) do node.flush_list(e.box) end
     fail((res and "" or "in the drawing, ") .. tostring(err or "unknown error"))
     return
   end
-  for _, e in pairs(memo) do node.flush_list(e.box) end
   if #res.res == 0 then node.write(box) else place_as_form(box, res.res) end
 end
 
@@ -704,6 +822,9 @@ function tp.flush()
   buf = {}
   local o = envopts
   envopts = ""
+  -- steps=N: tell Beamer the frame needs N overlays even if no \only<..> mentions them
+  local n = o:match("steps%s*=%s*(%d+)")
+  if n then tex.sprint("\\tikzppsteps{" .. n .. "}") end
   draw(src, o)
 end
 

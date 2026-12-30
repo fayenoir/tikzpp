@@ -165,7 +165,7 @@
     shapeWords_ = false;
     d->shape = shapeOut_ < 0 ? NS_BOX : shapeOut_;
     s.ext = d;
-    hasEligible_ = true;
+    markEligible();
   }
 
   // ------------------------------------------------------------- geometry

@@ -19,7 +19,8 @@
   struct Data3 {
     int what = 0;  // 1 camera 2 light 3 surface 4 solid 5 param3 6 axes3
     Code a, b, c, d, e, f;
-    int sx = -1, sy = -1;
+    int sx = -1, sy = -1, arr = -1, arr2 = -1;
+    bool hasRange = false;
     std::string kind;
     PtItem pt;
   };
@@ -30,6 +31,7 @@
     cam_.ux = -std::sin(el) * std::cos(az); cam_.uy = -std::sin(el) * std::sin(az); cam_.uz = std::cos(el);
   }
   void resetSolids() {
+    scene_.clear(); shadows_.clear(); sceneObjs_ = 0; sceneExact_ = false;
     cam_ = Cam3();
     setCam();
     lightX_ = 0.35; lightY_ = -0.45; lightZ_ = 0.82;
@@ -74,16 +76,28 @@
     } else if (cmd == "light") {
       s.k = SK_LIGHT;
       d->what = 2;
-      d->a = expr(); d->b = expr(); d->c = expr();
+      if (isP('(') && parenHasComma()) {  // light (1, -1, 2)  or  light 1 -1 2
+        p++; depth++;
+        d->a = expr(); need(','); d->b = expr(); need(','); d->c = expr();
+        depth--;
+        need(')');
+      } else { d->a = expr(); d->b = expr(); d->c = expr(); }
     } else if (cmd == "surface") {
       s.k = SK_SURFACE;
       d->what = 3;
       Scope sa, sb;
-      d->sx = pushVar("x", sa);
-      d->sy = pushVar("y", sb);
-      d->f = exprWhole();
-      popVar(sb); popVar(sa);
+      bool dataSurf = pk().t == T_ID && syms_.count(pk().s) && syms_[pk().s].arr && syms_[pk().s].dim == 2 &&
+                      !(pk1().t == T_PUNCT && (pk1().c == '[' || pk1().c == '.'));
+      if (dataSurf) { d->arr = syms_[pk().s].slot; p++; }
+      else {
+        d->sx = pushVar("x", sa);
+        d->sy = pushVar("y", sb);
+        d->f = exprWhole();
+        popVar(sb); popVar(sa);
+      }
       for (int k = 0; k < 2; k++) {
+        if (dataSurf && !(pk().t == T_ID && (pk().s == "x" || pk().s == "y") && pk1().t == T_PUNCT && pk1().c == '=')) break;
+        d->hasRange = true;
         std::string v = ident();
         if (v != "x" && v != "y") perr("expected x=a..b and y=c..d after the formula");
         need('=');
@@ -93,16 +107,26 @@
         Code hi = exprWhole();
         if (v == "x") { d->a = lo; d->b = hi; } else { d->c = lo; d->d = hi; }
       }
-      parseOpts(s.opt, bit(X_NSAMP) | bit(X_CMAP) | bit(X_WIRE) | bit(X_ZLO) | bit(X_ZHI) | bit(X_AMB));
+      parseOpts(s.opt, bit(X_NSAMP) | bit(X_CMAP) | bit(X_WIRE) | bit(X_ZLO) | bit(X_ZHI) | bit(X_AMB) | bit(X_HIDDEN) | bit(X_SHADOW) | bit(X_GROUND) | bit(X_SPEC) | bit(X_EXACT));
     } else if (cmd == "solid") {
       s.k = SK_SOLID;
       d->what = 4;
       d->kind = ident();
-      if (d->kind != "sphere" && d->kind != "cube" && d->kind != "cylinder" && d->kind != "cone") perr("solids: sphere, cube, cylinder, cone");
+      if (d->kind != "sphere" && d->kind != "cube" && d->kind != "cylinder" && d->kind != "cone" && d->kind != "torus") perr("solids: sphere, cube, cylinder, cone, torus");
       d->pt = parsePt();
       d->a = expr();
-      if (d->kind == "cylinder" || d->kind == "cone") d->b = expr();
-      parseOpts(s.opt, bit(X_NSAMP) | bit(X_WIRE) | bit(X_AMB));
+      if (d->kind == "cylinder" || d->kind == "cone" || d->kind == "torus") d->b = expr();
+      parseOpts(s.opt, bit(X_NSAMP) | bit(X_WIRE) | bit(X_AMB) | bit(X_HIDDEN) | bit(X_SHADOW) | bit(X_GROUND) | bit(X_SPEC) | bit(X_EXACT));
+    } else if (cmd == "mesh") {
+      s.k = SK_MESH;
+      d->what = 7;
+      for (int k = 0; k < 2; k++) {
+        auto it = pk().t == T_ID ? syms_.find(pk().s) : syms_.end();
+        if (it == syms_.end() || !it->second.arr) perr("mesh needs two lists: mesh points faces   (points like [(0,0,0),(1,0,0),(0,1,0)], faces like [[0,1,2]])");
+        (k == 0 ? d->arr : d->arr2) = it->second.slot;
+        p++;
+      }
+      parseOpts(s.opt, bit(X_WIRE) | bit(X_AMB) | bit(X_HIDDEN) | bit(X_SHADOW) | bit(X_GROUND) | bit(X_SPEC) | bit(X_EXACT));
     } else if (cmd == "param3") {
       s.k = SK_PARAM3;
       d->what = 5;
@@ -162,6 +186,7 @@
     const Data3& d = *static_cast<const Data3*>(s.ext.get());
     Style st = cur_;
     applyOpts(st, s.opt);
+    if (d.what == 1 || d.what == 2) flushScene();  // faces already added keep the old camera and light
     switch (d.what) {
       case 1: {
         auto get = [&](size_t i, double def) { return d.kind[i] == '1' ? eval(s.num[i]) : def; };
@@ -177,117 +202,9 @@
         break;
       }
       case 2: lightX_ = eval(d.a); lightY_ = eval(d.b); lightZ_ = eval(d.c); if (!fin(lightX_ + lightY_ + lightZ_)) rerr("bad light direction"); break;
-      case 3: {
-        double x0 = eval(d.a), x1 = eval(d.b), y0 = eval(d.c), y1 = eval(d.d);
-        if (!(fin(x0) && fin(x1) && fin(y0) && fin(y1))) rerr("surface ranges must be finite");
-        int n = (int)exNum(s.opt, X_NSAMP, 32);
-        n = std::max(2, std::min(n, 400));
-        std::vector<double> Z((size_t)(n + 1) * (size_t)(n + 1));
-        double zlo = 1e300, zhi = -1e300;
-        tickWork((long long)(n + 1) * (n + 1));
-        for (int i = 0; i <= n; i++) for (int j = 0; j <= n; j++) {
-          vars_[(size_t)d.sx] = x0 + (x1 - x0) * i / n;
-          vars_[(size_t)d.sy] = y0 + (y1 - y0) * j / n;
-          double z = eval(d.f);
-          Z[(size_t)i * (size_t)(n + 1) + (size_t)j] = z;
-          if (fin(z)) { zlo = std::min(zlo, z); zhi = std::max(zhi, z); }
-        }
-        if (exFlag(s.opt, X_ZLO)) zlo = exNum(s.opt, X_ZLO, zlo);
-        if (exFlag(s.opt, X_ZHI)) zhi = exNum(s.opt, X_ZHI, zhi);
-        if (!(zhi > zlo)) { zlo -= 0.5; zhi = zlo + 1; }
-        std::string cm = "viridis";
-        exStr(s.opt, X_CMAP, cm);
-        bool rev = false;
-        int cid = cmapFind(cm, rev);
-        if (cid < 0) rerr("unknown colour map '" + cm + "'");
-        double amb = exNum(s.opt, X_AMB, 0.45);
-        std::vector<Face> F;
-        F.reserve((size_t)n * (size_t)n);
-        auto Zat = [&](int i, int j) { return Z[(size_t)i * (size_t)(n + 1) + (size_t)j]; };
-        for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
-          double zz[4] = {Zat(i, j), Zat(i + 1, j), Zat(i + 1, j + 1), Zat(i, j + 1)};
-          if (!(fin(zz[0]) && fin(zz[1]) && fin(zz[2]) && fin(zz[3]))) continue;
-          double xs[4] = {x0 + (x1 - x0) * i / n, x0 + (x1 - x0) * (i + 1) / n, x0 + (x1 - x0) * (i + 1) / n, x0 + (x1 - x0) * i / n};
-          double ys[4] = {y0 + (y1 - y0) * j / n, y0 + (y1 - y0) * j / n, y0 + (y1 - y0) * (j + 1) / n, y0 + (y1 - y0) * (j + 1) / n};
-          Face f;
-          f.n = 4;
-          double cx = 0, cy = 0, cz = 0;
-          for (int k = 0; k < 4; k++) { f.q[k] = project3(xs[k], ys[k], zz[k]); cx += xs[k] / 4; cy += ys[k] / 4; cz += zz[k] / 4; }
-          f.depth = depth3(cx, cy, cz);
-          // normal from the diagonals
-          double ax = xs[2] - xs[0], ay = ys[2] - ys[0], az = zz[2] - zz[0], bx = xs[3] - xs[1], by = ys[3] - ys[1], bz = zz[3] - zz[1];
-          double nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx, nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-          if (nl > 0) { nx /= nl; ny /= nl; nz /= nl; }
-          Color base = st.fillOn && !exFlag(s.opt, X_CMAP) ? st.fill : cmapAt(cid, rev, (cz - zlo) / (zhi - zlo));
-          double sh = shade(nx, ny, nz, true, amb);
-          f.col = Color{clamp01(base.r * sh), clamp01(base.g * sh), clamp01(base.b * sh)};
-          F.push_back(f);
-        }
-        paintFaces(F, exFlag(s.opt, X_WIRE), st);
-        break;
-      }
-      case 4: {
-        std::vector<PtItem> one{d.pt};
-        // centre in space: evaluate the raw coordinates when written as (x,y,z)
-        double cx = 0, cy = 0, cz = 0;
-        if (d.pt.kind == 4) { cx = eval(d.pt.a); cy = eval(d.pt.b); cz = eval(d.pt.c); }
-        else if (d.pt.kind == 0) { cx = eval(d.pt.a); cy = eval(d.pt.b); }
-        else rerr("a solid's centre must be written like (x,y,z)");
-        double r = eval(d.a), h = d.kind == "cylinder" || d.kind == "cone" ? eval(d.b) : 0;
-        if (!fin(cx + cy + cz + r + h) || r <= 0) rerr("a solid needs a positive size");
-        int n = (int)exNum(s.opt, X_NSAMP, 24);
-        n = std::max(6, std::min(n, 200));
-        double amb = exNum(s.opt, X_AMB, 0.4);
-        Color base = st.fillOn ? st.fill : Color{0.55, 0.68, 0.85};
-        std::vector<Face> F;
-        auto add = [&](std::vector<std::array<double, 3>> v) {
-          // flat polygon with outward normal from vertex order (counter-clockwise seen from outside)
-          double nx = 0, ny = 0, nz = 0;
-          for (size_t i = 0; i < v.size(); i++) {
-            auto& a = v[i]; auto& b = v[(i + 1) % v.size()];
-            nx += (a[1] - b[1]) * (a[2] + b[2]); ny += (a[2] - b[2]) * (a[0] + b[0]); nz += (a[0] - b[0]) * (a[1] + b[1]);
-          }
-          double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-          if (nl < 1e-12) return;
-          nx /= nl; ny /= nl; nz /= nl;
-          if (nx * cam_.vx + ny * cam_.vy + nz * cam_.vz <= 0) return;  // back face of a closed solid
-          Face f;
-          f.n = (int)std::min<size_t>(4, v.size());
-          double mx = 0, my = 0, mz = 0;
-          for (int k = 0; k < f.n; k++) { f.q[k] = project3(v[(size_t)k][0], v[(size_t)k][1], v[(size_t)k][2]); mx += v[(size_t)k][0] / f.n; my += v[(size_t)k][1] / f.n; mz += v[(size_t)k][2] / f.n; }
-          f.depth = depth3(mx, my, mz);
-          double sh = shade(nx, ny, nz, false, amb);
-          f.col = Color{clamp01(base.r * sh), clamp01(base.g * sh), clamp01(base.b * sh)};
-          F.push_back(f);
-        };
-        typedef std::array<double, 3> V;
-        if (d.kind == "cube") {
-          double a = r / 2;
-          V p[8] = {V{cx - a, cy - a, cz - a}, V{cx + a, cy - a, cz - a}, V{cx + a, cy + a, cz - a}, V{cx - a, cy + a, cz - a},
-                    V{cx - a, cy - a, cz + a}, V{cx + a, cy - a, cz + a}, V{cx + a, cy + a, cz + a}, V{cx - a, cy + a, cz + a}};
-          add({p[0], p[3], p[2], p[1]}); add({p[4], p[5], p[6], p[7]}); add({p[0], p[1], p[5], p[4]});
-          add({p[1], p[2], p[6], p[5]}); add({p[2], p[3], p[7], p[6]}); add({p[3], p[0], p[4], p[7]});
-        } else if (d.kind == "sphere") {
-          int nu = n, nv = std::max(4, n / 2);
-          for (int i = 0; i < nu; i++) for (int j = 0; j < nv; j++) {
-            double a0 = 2 * M_PI * i / nu, a1 = 2 * M_PI * (i + 1) / nu, b0 = -M_PI / 2 + M_PI * j / nv, b1 = -M_PI / 2 + M_PI * (j + 1) / nv;
-            auto pt = [&](double a, double b) { return V{cx + r * std::cos(b) * std::cos(a), cy + r * std::cos(b) * std::sin(a), cz + r * std::sin(b)}; };
-            add({pt(a0, b0), pt(a1, b0), pt(a1, b1), pt(a0, b1)});
-          }
-        } else {  // cylinder, cone: axis along z from cz to cz+h
-          bool cone = d.kind == "cone";
-          for (int i = 0; i < n; i++) {
-            double a0 = 2 * M_PI * i / n, a1 = 2 * M_PI * (i + 1) / n;
-            V b0{cx + r * std::cos(a0), cy + r * std::sin(a0), cz}, b1{cx + r * std::cos(a1), cy + r * std::sin(a1), cz};
-            V t0{cx + (cone ? 0 : r * std::cos(a0)), cy + (cone ? 0 : r * std::sin(a0)), cz + h}, t1{cx + (cone ? 0 : r * std::cos(a1)), cy + (cone ? 0 : r * std::sin(a1)), cz + h};
-            if (cone) add({b0, b1, t0}); else add({b0, b1, t1, t0});
-            add({V{cx, cy, cz}, b1, b0});
-            if (!cone) add({V{cx, cy, cz + h}, t0, t1});
-          }
-        }
-        paintFaces(F, exFlag(s.opt, X_WIRE), st);
-        break;
-      }
+      case 3: execSurface3(s, d, st); break;
+      case 4: execSolid3(s, d, st); break;
+      case 7: execMesh3(s, d, st); break;
       case 5: {
         double a = eval(d.a), b = eval(d.b);
         if (!fin(a) || !fin(b)) rerr("param3 range must be finite");

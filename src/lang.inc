@@ -8,6 +8,24 @@
 // the parameters bound to the arguments), so they cost nothing at run time and
 // can read and write the caller's variables.
 
+  // ------------------------------------------------------------- call stack types
+  enum { AG_NUM = 1, AG_TEXT, AG_POINT, AG_ARRAY, AG_ALIAS_ARR, AG_ALIAS_STRARR, AG_ALIAS_NODE };
+  struct ParamDesc { int kind = 0, slot = -1, arity = 1, dim = 1; };
+  struct ProcInst {  // one expansion of a procedure body; run through a frame when it recurses or returns a value
+    std::string name;
+    std::vector<ParamDesc> params;
+    std::vector<Stmt> body;
+    int vLo = 0, vHi = 0, aLo = 0, aHi = 0, sLo = 0, sHi = 0, tLo = 0, tHi = 0;  // frame slot ranges
+    bool recursive = false, hasReturn = false;
+  };
+  struct BoundVal { double n = 0; std::string s; std::vector<double> a; int cols = 0; };
+  struct CallData { int inst = -1; std::vector<Stmt> pre; std::vector<int> tmp; };
+  std::vector<std::shared_ptr<ProcInst>> insts_;
+  std::vector<int> instStack_;  // instances whose body is being parsed
+  double retVal_ = 0;
+  int procDepth_ = 0;
+  const char* stackBase_ = nullptr;
+
   // ------------------------------------------------------------- state
   struct ProcDef {
     std::string name;
@@ -16,6 +34,7 @@
     std::shared_ptr<std::vector<Tok>> toks;
     size_t bodyBegin = 0, bodyEnd = 0;
     bool active = false;
+    int activeInst = -1;
   };
   std::unordered_map<std::string, ProcDef> procs_;
   std::shared_ptr<std::vector<Tok>> curToks_;
@@ -43,6 +62,11 @@
   // Values handed over by \tikzppset / the environment options.
   void seedExternals() {
     curToks_ = pool_[0];
+    if (![&]() { for (const Request::Var& v : rq_.vars) if (v.name == "slide") return true; return false; }()) {
+      int slot = newVar();  // the Beamer overlay number; large when not in Beamer, so every step shows
+      syms_["slide"] = Sym{false, slot, 1};
+      extNum_.push_back({slot, 1e6});
+    }
     for (const Request::Var& v : rq_.vars) {
       if (!validName(v.name)) continue;
       extNames_.insert(v.name);
@@ -83,6 +107,9 @@
     rng_ = 2463534242u;
     curLine_ = 0;
     callDepth_ = runNest_ = 0;
+    procDepth_ = 0;
+    retVal_ = 0;
+    compCnt_ = 0;
     work_ = 0;
     nextCheck_ = 65536;
     skipped_ = 0;
@@ -141,6 +168,15 @@
     if (it == syms_.end()) noteCreated(name);
     int slot = newArr(arity);
     syms_[name] = Sym{true, slot, arity};
+    return slot;
+  }
+  // declares a list or matrix; a name keeps one shape (list or matrix) for the whole drawing
+  int declareArrDim(const std::string& name, int arity, int dim, int line) {
+    auto it = syms_.find(name);
+    if (it != syms_.end() && it->second.arr && it->second.dim != dim)
+      throw Error{"'" + name + "' is a " + std::string(it->second.dim == 2 ? "matrix" : "list") + "; use a new name for a " + std::string(dim == 2 ? "matrix" : "list"), line};
+    int slot = declareArr(name, arity);
+    syms_[name].dim = dim;
     return slot;
   }
   int declareStr(const std::string& name) {
@@ -369,7 +405,7 @@
     if (spec) {
       s.k = SK_LETARR;
       s.spec = spec;
-      s.arr = declareArr(name, spec->arity);
+      s.arr = declareArrDim(name, spec->arity, spec->dim, s.line);
     } else {
       s.k = SK_LET;
       s.num.push_back(exprWhole());
@@ -378,9 +414,9 @@
   }
 
   // ------------------------------------------------------- procedures
-  enum { AG_NUM = 1, AG_TEXT, AG_POINT, AG_ARRAY, AG_ALIAS_ARR, AG_ALIAS_STRARR, AG_ALIAS_NODE };
   struct ArgVal {
     int kind = 0;
+    int dim = 1;
     Code num;
     Template tmpl;
     PtItem pt;
@@ -426,7 +462,7 @@
         if (it->second.kind == 3 && !dotted) { a.kind = AG_ALIAS_STRARR; a.slot = it->second.slot; p++; return a; }
         if (it->second.kind == 4 && !dotted) { a.kind = AG_ALIAS_NODE; a.slot = it->second.slot; p++; return a; }
         if (it->second.kind == 4 && atPt()) { a.kind = AG_POINT; a.pt = parsePt(); return a; }
-        if (it->second.arr && !dotted) { a.kind = AG_ALIAS_ARR; a.slot = it->second.slot; a.arity = it->second.arity; p++; return a; }
+        if (it->second.arr && !dotted) { a.kind = AG_ALIAS_ARR; a.slot = it->second.slot; a.arity = it->second.arity; a.dim = it->second.dim; p++; return a; }
         if (it->second.arr && it->second.arity >= 2 && dotted && n.c == '[') {
           // pts[i] is a point, pts[i].x a number
           size_t save = p;
@@ -498,15 +534,17 @@
     procs_[pd.name] = std::move(pd);
   }
   // bind a parameter name to a fresh slot (or an alias) and emit the statement that fills it
-  void bindArg(const std::string& pname, const ArgVal& a, std::vector<Scope>& scs, std::vector<Stmt>& pre, int line) {
+  void bindArg(const std::string& pname, const ArgVal& a, std::vector<Scope>& scs, std::vector<Stmt>& pre, int line, ParamDesc& pd) {
     scs.emplace_back();
     Scope& sc = scs.back();
     Stmt st;
     st.line = line;
+    pd.kind = a.kind;
     switch (a.kind) {
       case AG_NUM: {
         st.k = SK_LET;
         st.slot = pushVar(pname, sc);
+        pd.slot = st.slot;
         st.num.push_back(a.num);
         pre.push_back(std::move(st));
         break;
@@ -519,6 +557,7 @@
         sc.had = it != syms_.end();
         if (sc.had) sc.old = it->second;
         st.slot = nstrs_++;
+        pd.slot = st.slot;
         syms_[pname] = Sym{false, st.slot, 1, 2};
         pre.push_back(std::move(st));
         break;
@@ -526,14 +565,20 @@
       case AG_POINT: {
         st.k = SK_LETPT;
         st.pts.push_back(a.pt);
-        st.arr = pushArrAlias(pname, a.pt.kind == 4 ? 3 : (a.pt.kind == 2 ? a.pt.arity : 2), sc);
+        pd.arity = a.pt.kind == 4 ? 3 : (a.pt.kind == 2 ? a.pt.arity : 2);
+        st.arr = pushArrAlias(pname, pd.arity, sc);
+        pd.slot = st.arr;
         pre.push_back(std::move(st));
         break;
       }
       case AG_ARRAY: {
         st.k = SK_LETARR;
         st.spec = a.spec;
+        pd.arity = a.arity;
+        pd.dim = a.spec ? a.spec->dim : 1;
         st.arr = pushArrAlias(pname, a.arity, sc);
+        syms_[pname].dim = pd.dim;
+        pd.slot = st.arr;
         pre.push_back(std::move(st));
         break;
       }
@@ -542,19 +587,17 @@
         auto it = syms_.find(pname);
         sc.had = it != syms_.end();
         if (sc.had) sc.old = it->second;
-        if (a.kind == AG_ALIAS_ARR) syms_[pname] = Sym{true, a.slot, a.arity};
+        pd.slot = a.slot; pd.arity = a.arity; pd.dim = a.dim;
+        if (a.kind == AG_ALIAS_ARR) syms_[pname] = Sym{true, a.slot, a.arity, 0, a.dim};
         else if (a.kind == AG_ALIAS_STRARR) syms_[pname] = Sym{false, a.slot, 1, 3};
         else syms_[pname] = Sym{false, a.slot, 1, 4};
         break;
       }
     }
   }
-  void parseProcCall(const std::string& name, std::vector<Stmt>& out, int line) {
-    ProcDef* pd = &procs_[name];
-    if (pd->active) throw Error{"procedure '" + name + "' calls itself: recursion is not supported", line};
-    if (expandDepth_ >= 24) throw Error{"procedures are nested too deeply", line};
+  // the arguments of a call: parenthesised "f(a, b)" or bare "f a b", missing ones filled from the defaults
+  void parseCallArgs(const std::string& name, ProcDef* pd, std::vector<ArgVal>& args, int line) {
     size_t np = pd->params.size();
-    std::vector<ArgVal> args;
     bool paren = isP('(') && !pk().sp;
     if (paren) {
       p++;
@@ -585,26 +628,41 @@
       args.push_back(parseArg());
       T = sv; p = sp_; curToks_ = sc_;
     }
-    OptSet opts;
-    parseOpts(opts, ~Mask());
-    // bind
+  }
+  // Expands one call: binds the parameters and parses the body into `body` (macro expansion).
+  // The instance remembers its frame so that it can also be run as a real call (recursion, return values).
+  int expandInstance(const std::string& name, ProcDef* pd, std::vector<ArgVal>& args, int line, std::vector<Stmt>& pre, std::vector<Stmt>& body) {
+    if (expandDepth_ >= 24) throw Error{"procedures are nested too deeply", line};
+    size_t np = pd->params.size();
+    auto inst = std::make_shared<ProcInst>();
+    inst->name = name;
+    int id = (int)insts_.size();
+    insts_.push_back(inst);
+    inst->vLo = nvars_; inst->aLo = narrs_; inst->sLo = nstrs_; inst->tLo = nstrArrs_;
     std::vector<Scope> scs;
     scs.reserve(np);
-    std::vector<Stmt> pre;
-    for (size_t i = 0; i < np; i++) bindArg(pd->params[i], args[i], scs, pre, line);
-    // expand the body
+    inst->params.resize(np);
+    for (size_t i = 0; i < np; i++) bindArg(pd->params[i], args[i], scs, pre, line, inst->params[i]);
     const std::vector<Tok>* sv = T;
     size_t sp_ = p;
     std::shared_ptr<std::vector<Tok>> svc = curToks_;
-    int sdepth = depth;
+    int sdepth = depth, sedepth = edepth_, snest = nest_, sloop = loopDepth_;
     depth = 0;
+    loopDepth_ = 0;
     T = pd->toks.get();
     curToks_ = pd->toks;
     p = pd->bodyBegin;
     size_t endIdx = pd->bodyEnd, mark = created_.size();
     pd->active = true;
+    pd->activeInst = id;
+    instStack_.push_back(id);
     expandDepth_++;
-    std::vector<Stmt> body;
+    auto unwind = [&]() {
+      pd->active = false;
+      pd->activeInst = -1;
+      instStack_.pop_back();
+      expandDepth_--;
+    };
     try {
       for (;;) {
         skipNL();
@@ -614,15 +672,97 @@
         if (++expandedStmts_ > 400000) throw Error{"procedures expand to too many statements", line};
       }
     } catch (...) {
-      pd->active = false;
-      expandDepth_--;
+      unwind();
       throw;
     }
-    pd->active = false;
-    expandDepth_--;
-    T = sv; p = sp_; curToks_ = svc; depth = sdepth;
+    unwind();
+    T = sv; p = sp_; curToks_ = svc; depth = sdepth; edepth_ = sedepth; nest_ = snest; loopDepth_ = sloop;
+    inst->vHi = nvars_; inst->aHi = narrs_; inst->sHi = nstrs_; inst->tHi = nstrArrs_;
     for (size_t i = scs.size(); i-- > 0;) popVar(scs[i]);
     while (created_.size() > mark) { syms_.erase(created_.back()); created_.pop_back(); }
+    return id;
+  }
+  // statements that evaluate the arguments of a call into temporary slots (the frame is saved afterwards)
+  Stmt makeCallStmt(int instId, const std::vector<ArgVal>& args, int line) {
+    ProcInst& in = *insts_[(size_t)instId];
+    auto cd = std::make_shared<CallData>();
+    cd->inst = instId;
+    for (size_t i = 0; i < in.params.size(); i++) {
+      const ArgVal& a = args[i];
+      const ParamDesc& pd = in.params[i];
+      Stmt st;
+      st.line = line;
+      int tmp = -1;
+      auto bad = [&](const char* what) {
+        throw Error{"call of '" + in.name + "': argument " + std::to_string(i + 1) + " must be " + what, line};
+      };
+      switch (pd.kind) {
+        case AG_NUM:
+          if (a.kind != AG_NUM) bad("a number");
+          st.k = SK_LET; st.slot = tmp = newVar(); st.num.push_back(a.num);
+          break;
+        case AG_TEXT:
+          if (a.kind != AG_TEXT) bad("text");
+          st.k = SK_LETSTR; st.tmpl = a.tmpl; st.slot = tmp = nstrs_++;
+          break;
+        case AG_POINT: case AG_ARRAY:
+          if (a.kind == AG_POINT) {
+            int ar = a.pt.kind == 4 ? 3 : (a.pt.kind == 2 ? a.pt.arity : 2);
+            if (ar != pd.arity) bad("a point of the same kind as in the first call");
+            st.k = SK_LETPT; st.pts.push_back(a.pt); st.arr = tmp = newArr(ar);
+          } else if (a.kind == AG_ARRAY) {
+            if (a.arity != pd.arity) bad("a list of the same kind as in the first call");
+            st.k = SK_LETARR; st.spec = a.spec; st.arr = tmp = newArr(a.arity);
+          } else if (a.kind == AG_ALIAS_ARR) {
+            if (a.arity != pd.arity) bad("a list of the same kind as in the first call");
+            st.k = SK_LETARR;
+            st.spec = std::make_shared<ArrSpec>();
+            st.spec->kind = 4; st.spec->srcArr = a.slot; st.spec->arity = a.arity; st.spec->dim = a.dim;
+            st.arr = tmp = newArr(a.arity);
+          } else bad("a point or a list");
+          break;
+        default:  // aliases: the same storage as in the first call
+          if (a.kind != pd.kind || a.slot != pd.slot)
+            bad("the same list or node as in the first call (lists and nodes are shared, not copied)");
+          break;
+      }
+      if (tmp >= 0) cd->pre.push_back(std::move(st));
+      cd->tmp.push_back(tmp);
+    }
+    Stmt call;
+    call.k = SK_CALL;
+    call.line = line;
+    call.ext = cd;
+    return call;
+  }
+  void parseProcCall(const std::string& name, std::vector<Stmt>& out, int line) {
+    ProcDef* pd = &procs_[name];
+    std::vector<ArgVal> args;
+    parseCallArgs(name, pd, args, line);
+    OptSet opts;
+    parseOpts(opts, ~Mask());
+    auto wrap = [&](Stmt inner) {
+      Stmt blk;
+      blk.line = line;
+      blk.k = opts.ops.empty() ? SK_BLOCK : SK_WITH;
+      blk.opt = std::move(opts);
+      blk.body.push_back(std::move(inner));
+      out.push_back(std::move(blk));
+    };
+    if (pd->active) {  // a call from inside the procedure itself: recursion, run with a frame
+      insts_[(size_t)pd->activeInst]->recursive = true;
+      hasLoops_ = true;
+      wrap(makeCallStmt(pd->activeInst, args, line));
+      return;
+    }
+    std::vector<Stmt> pre, body;
+    int id = expandInstance(name, pd, args, line, pre, body);
+    ProcInst& in = *insts_[(size_t)id];
+    if (in.recursive || in.hasReturn) {
+      in.body = std::move(body);
+      wrap(makeCallStmt(id, args, line));
+      return;
+    }
     Stmt blk;
     blk.line = line;
     blk.k = opts.ops.empty() ? SK_BLOCK : SK_WITH;
@@ -630,6 +770,74 @@
     blk.body = std::move(pre);
     for (Stmt& b : body) blk.body.push_back(std::move(b));
     out.push_back(std::move(blk));
+  }
+  // f(x, y) inside an expression: numbers and lists in, one number out (the procedure uses "return")
+  NP pProcCallExpr(const std::string& name, int line) {
+    ProcDef* pd = &procs_[name];
+    size_t np = pd->params.size();
+    p++;  // '('
+    depth++;
+    std::vector<ArgVal> args;
+    std::vector<NP> nums;
+    while (!isP(')')) {
+      if (args.size() >= np) perr("'" + name + "' takes " + std::to_string(np) + " argument(s)");
+      ArgVal a;
+      if (pk().t == T_ID) {
+        auto it = syms_.find(pk().s);
+        const Tok& n = pk1();
+        if (it != syms_.end() && it->second.arr && !(n.t == T_PUNCT && (n.c == '[' || n.c == '.'))) {
+          a.kind = AG_ALIAS_ARR; a.slot = it->second.slot; a.arity = it->second.arity; a.dim = it->second.dim;
+          p++;
+          args.push_back(a);
+          if (isP(',')) p++;
+          continue;
+        }
+      }
+      a.kind = AG_NUM;
+      nums.push_back(pTern());
+      args.push_back(a);
+      if (isP(',')) p++;
+      else if (!isP(')')) perr("expected ',' or ')' after the argument");
+    }
+    depth--;
+    need(')');
+    for (size_t i = args.size(); i < np; i++) {
+      if (pd->defaults[i].first == pd->defaults[i].second)
+        throw Error{"'" + name + "' needs " + std::to_string(np) + " argument(s) but got " + std::to_string(args.size()) + " (missing '" + pd->params[i] + "')", line};
+      const std::vector<Tok>* sv = T;
+      size_t sp_ = p;
+      int sd = depth;
+      std::shared_ptr<std::vector<Tok>> sc_ = curToks_;
+      T = pd->toks.get();
+      curToks_ = pd->toks;
+      p = pd->defaults[i].first;
+      depth = 1;
+      ArgVal a;
+      a.kind = AG_NUM;
+      nums.push_back(pTern());
+      args.push_back(a);
+      T = sv; p = sp_; curToks_ = sc_; depth = sd;
+    }
+    int id;
+    if (pd->active) {
+      id = pd->activeInst;
+      insts_[(size_t)id]->recursive = true;
+      hasLoops_ = true;
+    } else {
+      std::vector<Stmt> pre, body;
+      id = expandInstance(name, pd, args, line, pre, body);
+      insts_[(size_t)id]->body = std::move(body);
+      if (!insts_[(size_t)id]->hasReturn) throw Error{"'" + name + "' does not return a value: add a 'return' statement", line};
+    }
+    const ProcInst& in = *insts_[(size_t)id];
+    for (size_t i = 0; i < np; i++) {
+      const ParamDesc& d = in.params[i];
+      if (d.kind == AG_NUM) { if (args[i].kind != AG_NUM) throw Error{"argument " + std::to_string(i + 1) + " of '" + name + "' must be a number", line}; }
+      else if (d.kind == AG_ALIAS_ARR) { if (args[i].kind != AG_ALIAS_ARR || args[i].slot != d.slot) throw Error{"argument " + std::to_string(i + 1) + " of '" + name + "' must be the same list as in the first call", line}; }
+      else throw Error{"'" + name + "' takes a point, text or node, so call it as a statement; in an expression it takes numbers and lists", line};
+    }
+    int nn = (int)nums.size();  // read before the vector is moved (argument evaluation order is unspecified)
+    return mkN(O_CALLP, id, nn, std::move(nums), false);
   }
 
   // ------------------------------------------------------- include
@@ -699,10 +907,24 @@
     }
     if (cmd == "while") {
       s.k = SK_WHILE;
+      hasLoops_ = true;
       s.cond = exprWhole();
       loopDepth_++;
       parseBody(s.body);
       loopDepth_--;
+      endStmt();
+      out.push_back(std::move(s));
+      return true;
+    }
+    if (cmd == "graph") {
+      parseGraph(out, s.line);
+      return true;
+    }
+    if (cmd == "return") {
+      if (instStack_.empty()) throw Error{"'return' can only be used inside a proc", s.line};
+      insts_[(size_t)instStack_.back()]->hasReturn = true;
+      s.k = SK_RETURN;
+      if (!atEnd()) s.num.push_back(exprWhole());
       endStmt();
       out.push_back(std::move(s));
       return true;
@@ -769,6 +991,7 @@
           if (++guard > 50000000LL) rerr("while loop ran too long");
           tickWork(1);
           execBody(s.body);
+          if (ctl_ == 3) break;
           if (ctl_ == 1) { ctl_ = 0; break; }
           if (ctl_ == 2) ctl_ = 0;
         }

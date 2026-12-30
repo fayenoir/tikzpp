@@ -50,7 +50,7 @@ jobs:
         env:
           TPBIN: ${{ github.workspace }}/tex/tikzpp
         run: |
-          for t in t_lang t_err t_new; do python tests/$t.py; done
+          for t in t_lang t_err t_new t_v04; do python tests/$t.py; done
 
   demo:
     runs-on: ubuntu-latest
@@ -63,8 +63,12 @@ jobs:
         working-directory: examples
         env:
           TEXINPUTS: "../tex//:"
-        run: lualatex --shell-escape -interaction=nonstopmode -halt-on-error demo.tex
+        run: |
+          lualatex --shell-escape -interaction=nonstopmode -halt-on-error demo.tex
+          lualatex --shell-escape -interaction=nonstopmode -halt-on-error demo04.tex
       - uses: actions/upload-artifact@v4
         with:
           name: demo-pdf
-          path: examples/demo.pdf
+          path: |
+            examples/demo.pdf
+            examples/demo04.pdf

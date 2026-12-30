@@ -33,7 +33,12 @@
   GS gs_;
   std::vector<GS> gsStack_;
 
-  bool wantAnalysis() const { return formsOn_ && hasEligible_ && !rq_.noForms; }
+  // The analysis pass runs the program once to count identical shapes. It cannot find three equal shapes unless
+  // the program has at least three shape statements or something that repeats (a loop, a recursion, a chart).
+  int eligibleStmts_ = 0;
+  bool hasLoops_ = false;
+  void markEligible() { hasEligible_ = true; eligibleStmts_++; }
+  bool wantAnalysis() const { return formsOn_ && hasEligible_ && !rq_.noForms && (hasLoops_ || eligibleStmts_ >= 3); }
   void resetForms() {
     fbOn_ = false;
     formSeq_ = 0;

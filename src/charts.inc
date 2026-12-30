@@ -24,6 +24,9 @@
     int group = 0;              // bar group
     int cidx = 0;               // index into the colour palette
     std::vector<double> edges;  // hist bin edges
+    std::vector<double> dx, dy; // vector components / box statistics
+    std::string imgName;        // heatmap image resource
+    double cbLo = 0, cbHi = 0;  // colour range (colour bar)
   };
   struct SerData {
     std::vector<std::shared_ptr<ArrSpec>> data;
@@ -31,11 +34,18 @@
     int slot = -1;
     PtItem pt;
     Template txt;
+    Code f2, g;                 // second formulas (vector fields, between), right-hand side of implicit
+    int slot2 = -1, slot3 = -1; // more variable slots (y, x/y of ode2)
+    bool hasRhs = false;
+    std::shared_ptr<ArrSpec> lev;  // contour levels
+    int heatArr = -1;
   };
   struct ChartCtx {
     std::vector<Series> series;
     int nBars = 0;
     int colorCount = 0, lastCidx = 0;
+    bool hasXlim = false, hasYlim = false, consumed = false;
+    double xlim0 = 0, xlim1 = 1, ylim0 = 0, ylim1 = 1;
   };
   ChartCtx* chartCur_ = nullptr;
   int chartDepth_ = 0;
@@ -43,7 +53,7 @@
   void resetCharts() { chartCur_ = nullptr; }
   static bool isSeriesCmd(const std::string& c) {
     return c == "series" || c == "scatter" || c == "bars" || c == "hist" || c == "area" || c == "fn" || c == "errbars" ||
-           c == "hline" || c == "vline" || c == "note";
+           c == "hline" || c == "vline" || c == "note" || isExtSeries(c);
   }
 
   // ------------------------------------------------------------- parsing
@@ -75,19 +85,21 @@
   void parseChart(Stmt& s) {
     if (chartDepth_ > 0) perr("charts cannot be nested");
     s.k = SK_CHART;
-    hasEligible_ = true;
+    markEligible();
+    hasLoops_ = true;
     s.pts.push_back(parsePt());
     s.num.push_back(expr());
     s.num.push_back(expr());
     Mask allow = bit(X_XLABEL) | bit(X_YLABEL) | bit(X_TITLE) | bit(X_XLOG) | bit(X_YLOG) | bit(X_GRIDLINES) | bit(X_LEGENDPOS) |
                  bit(X_NOLEGEND) | bit(X_XLIM) | bit(X_YLIM) | bit(X_XTICKS) | bit(X_YTICKS) | bit(X_STACK) | bit(X_CATS) |
-                 bit(X_NOAXES) | bit(X_FONTSIZE) | bit(X_XFMT) | bit(X_YFMT) | bit(X_MINORTICKS) | bit(X_BARW) | bit(X_BOX);
+                 bit(X_NOAXES) | bit(X_FONTSIZE) | bit(X_XFMT) | bit(X_YFMT) | bit(X_MINORTICKS) | bit(X_BARW) | bit(X_BOX) | bit(X_COLORBAR);
     parseOpts(s.opt, allow);
     chartDepth_++;
     try { parseBody(s.body); } catch (...) { chartDepth_--; throw; }
     chartDepth_--;
   }
   void parseSeries(const std::string& cmd, Stmt& s) {
+    if (isExtSeries(cmd)) { parseSeriesExt(cmd, s); return; }
     s.k = SK_SERIES;
     s.name = cmd;
     auto d = std::make_shared<SerData>();
@@ -240,6 +252,10 @@
         S.y.push_back(eval(d.f));
       }
       tickWork(ns);
+    } else if (isExtSeries(S.type)) {
+      chartCur_->consumed = false;
+      execSeriesExt(s, d, S);
+      if (chartCur_->consumed) { chartCur_->consumed = false; return; }
     } else if (S.type == "hline" || S.type == "vline") {
       S.val = eval(d.a);
       if (!fin(S.val)) return;
@@ -251,7 +267,8 @@
       S.text = evalTemplate(d.txt);
     }
     if (chartCur_->series.size() > 4000) rerr("too many series in one chart");
-    if (S.type == "series" || S.type == "scatter" || S.type == "area" || S.type == "bars" || S.type == "hist" || S.type == "fn") {
+    if (S.type == "series" || S.type == "scatter" || S.type == "area" || S.type == "bars" || S.type == "hist" || S.type == "fn" ||
+        S.type == "between" || S.type == "box" || S.type == "quiver" || S.type == "slope") {
       S.cidx = chartCur_->colorCount++;
       chartCur_->lastCidx = S.cidx;
     } else S.cidx = chartCur_->lastCidx;  // error bars and reference lines follow the series before them
@@ -423,6 +440,8 @@
     double W = eval(s.num[0]), H = eval(s.num[1]);
     if (!fin(W) || !fin(H) || W <= 0 || H <= 0) rerr("a chart needs a positive width and height, like: chart (0,0) 8 5");
     ChartCtx C;
+    if (const Extra* e = findEx(s.opt, X_XLIM)) { C.xlim0 = eval(e->c); C.xlim1 = eval(e->c2); C.hasXlim = fin(C.xlim0) && fin(C.xlim1) && C.xlim0 < C.xlim1; }
+    if (const Extra* e = findEx(s.opt, X_YLIM)) { C.ylim0 = eval(e->c); C.ylim1 = eval(e->c2); C.hasYlim = fin(C.ylim0) && fin(C.ylim1) && C.ylim0 < C.ylim1; }
     ChartCtx* saved = chartCur_;
     chartCur_ = &C;
     try { execBody(s.body); } catch (...) { chartCur_ = saved; throw; }
@@ -463,7 +482,14 @@
       } else if (S.type == "hline") addy(S.val);
       else if (S.type == "vline") addx(S.val);
       else if (S.type == "note") { addx(S.nx); addy(S.ny); }
-      else {
+      else if (S.type == "box") {
+        anyBars = true; catBars = true;
+        ncat = std::max(ncat, S.dx.size() / 5);
+        for (size_t i = 0; i < S.dx.size() / 5; i++) { addy(S.dx[i * 5]); addy(S.dx[i * 5 + 4]); }
+        for (size_t k = 0; k + 1 < S.dy.size(); k += 2) addy(S.dy[k + 1]);
+      } else if (S.type == "between") {
+        for (size_t i = 0; i < S.x.size(); i++) { addx(S.x[i]); addy(S.y[i]); if (i < S.z.size()) addy(S.z[i]); }
+      } else {
         for (size_t i = 0; i < S.x.size(); i++) {
           addx(S.x[i]); addy(S.y[i]);
           if (S.type == "errbars" && i < S.e.size() && fin(S.e[i])) { addy(S.y[i] - S.e[i]); addy(S.y[i] + S.e[i]); }
@@ -473,6 +499,12 @@
     }
     if (catBars && !valueBars && ncat > 0) { xlo = 0.5; xhi = (double)ncat + 0.5; }
     bool xfix = false, yfix = false;
+    bool boxOut = false;
+    for (const Series& S : C.series) {
+      if (S.type == "heatmap") xfix = yfix = true;  // an image fills the plot area exactly
+      if (S.type == "box" && !S.dy.empty()) boxOut = true;
+    }
+    if (boxOut && yhi > ylo && !ylog) { double pad = 0.04 * (yhi - ylo); yhi += pad; ylo -= ylo < 0 ? pad : 0; }
     if (const Extra* e = findEx(o, X_XLIM)) { xlo = eval(e->c); xhi = eval(e->c2); xfix = true; }
     if (const Extra* e = findEx(o, X_YLIM)) { ylo = eval(e->c); yhi = eval(e->c2); yfix = true; }
     if (xfix && !(fin(xlo) && fin(xhi) && xlo < xhi)) rerr("xlim needs two finite numbers with the smaller first");
@@ -585,6 +617,7 @@
       if (exStr(o, X_TITLE, title) && !title.empty()) { Pt a = D(0.5, 1); lab(a.x, a.y + 5, title, 50, 0, "\\bfseries " + lblFont, 0); }
     }
     drawLegend(C, o, X0, Y0, X1, Y1, tickFont);
+    if (exFlag(o, X_COLORBAR)) drawColorbar(C, o, X1, Y0, Y1, tickFont, cst);
   }
   template <class MX, class MY, class DD>
   void drawSeries(ChartCtx& C, MX mapx, MY mapy, DD D, const Axis& ay, bool stacked, bool markersOnly) {
@@ -596,6 +629,7 @@
       double lw = S.st.lw == cur_.lw ? 1.0 : S.st.lw;
       Style ls = S.st;
       ls.stroke = col; ls.lw = lw; ls.fillOn = false; ls.cap = 1; ls.join = 1;
+      if (drawSeriesExt(S, mapx, mapy, D, markersOnly)) continue;
       if (S.type == "series" || S.type == "fn" || S.type == "area" || S.type == "scatter") {
         std::string mark = S.mark;
         if (S.type == "scatter" && mark.empty()) mark = "o";
@@ -766,7 +800,7 @@
     struct En { const Series* S; double w, h; int idx; };
     std::vector<En> en;
     for (const Series& S : C.series) {
-      if (S.label.empty() || S.type == "errbars" || S.type == "note") continue;
+      if (S.label.empty() || S.type == "errbars" || S.type == "note" || S.type == "heatmap") continue;
       En e;
       e.S = &S; e.idx = S.cidx;
       measureLabel(S.label, font, 0, e.w, e.h);
@@ -798,17 +832,17 @@
       double cy = by + bh - pad - rowh * (double)i - (rowh - 2) / 2;
       Color col = S.colorSet ? S.st.stroke : palette(en[i].idx);
       double gx0 = bx + pad, gx1 = gx0 + glyph, gm = (gx0 + gx1) / 2;
-      if (S.type == "bars" || S.type == "hist" || S.type == "area") {
+      if (S.type == "bars" || S.type == "hist" || S.type == "area" || S.type == "between" || S.type == "box") {
         Path R;
         R.m(gx0 + 2, cy - 3); R.l(gx1 - 2, cy - 3); R.l(gx1 - 2, cy + 3); R.l(gx0 + 2, cy + 3); R.z();
         Style fs;
         fs.fillOn = true; fs.fill = S.st.fillOn ? S.st.fill : col;
-        fs.fa = S.type == "area" && !S.st.fillOn ? 0.3 : 1;
-        fs.strokeOn = S.type != "area";
+        fs.fa = (S.type == "area" || S.type == "between") && !S.st.fillOn ? 0.3 : 1;
+        fs.strokeOn = S.type != "area" && S.type != "between";
         fs.stroke = mixTo(fs.fill, 0.35, Color{0, 0, 0}); fs.lw = 0.4;
         paint(R, fs);
       } else {
-        bool lineGlyph = S.type == "series" || S.type == "fn" || S.type == "hline" || S.type == "vline";
+        bool lineGlyph = S.type == "series" || S.type == "fn" || S.type == "hline" || S.type == "vline" || S.type == "quiver" || S.type == "slope";
         if (lineGlyph && S.st.strokeOn) {
           Path L;
           L.m(gx0, cy); L.l(gx1, cy);

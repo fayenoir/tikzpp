@@ -81,13 +81,16 @@
       double x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x), y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
       if (d.mode == 0) {
         tickWork((long long)W * (long long)H / 8 + 1);
+        std::vector<double> xsRow, rowOut;
         for (long r = 0; r < H; r++) {
           vars_[(size_t)d.sy] = y1 - (y1 - y0) * ((double)r + 0.5) / (double)H;
-          for (long c = 0; c < W; c++) {
-            vars_[(size_t)d.sx] = x0 + (x1 - x0) * ((double)c + 0.5) / (double)W;
-            double x = eval(d.f);
-            v[(size_t)(r * W + c)] = fin(x) ? (float)x : NO;
+          if ((long)xsRow.size() != W) {
+            xsRow.resize((size_t)W);
+            rowOut.resize((size_t)W);
+            for (long c = 0; c < W; c++) xsRow[(size_t)c] = x0 + (x1 - x0) * ((double)c + 0.5) / (double)W;
           }
+          evalMany(d.f, d.sx, xsRow.data(), (size_t)W, rowOut.data());  // a whole row of pixels per pass
+          for (long c = 0; c < W; c++) { double x = rowOut[(size_t)c]; v[(size_t)(r * W + c)] = fin(x) ? (float)x : NO; }
           if ((r & 63) == 0) tickWork(W / 4 + 1);
         }
       } else {

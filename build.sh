@@ -12,8 +12,8 @@ if [ "$1" = "--windows" ]; then
   exit 0
 fi
 if [ "$(uname)" = "Darwin" ]; then SH="-dynamiclib -undefined dynamic_lookup"; else SH="-shared -fPIC -fvisibility=hidden"; fi
-g++ -O2 -std=c++17 $SH -DFD_MODULE src/tikzpp.cpp -o tex/tikzpp_core.so -ldl
-g++ -O2 -std=c++17 -DFD_CLI src/tikzpp.cpp -o tex/tikzpp
+g++ -O2 -std=c++17 -pthread $SH -DFD_MODULE src/tikzpp.cpp -o tex/tikzpp_core.so -ldl
+g++ -O2 -std=c++17 -pthread -DFD_CLI src/tikzpp.cpp -o tex/tikzpp
 echo "built tex/tikzpp_core.so and tex/tikzpp"
 if [ "$1" = "--asan" ]; then
   g++ -O1 -g -std=c++17 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DFD_CLI src/tikzpp.cpp -o build/tikzpp_asan

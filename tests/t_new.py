@@ -16,7 +16,7 @@ r = ok('''proc ring(p, r=0.5, n=3) {
 ring((0,0))
 ring((2,0), 0.2, 2)''', noforms=True)
 check("proc defaults", "err" not in r and r["ops"].count("c\n") >= 5*4, r.get("err"))
-check("proc recursion", "recurs" in (err('proc f(a) { f(a) }\nf(1)') or ""))
+check("runaway recursion stops with a clean error", "nested too deeply" in (err("proc f(a) { f(a) }\nf(1)") or ""))
 check("proc arity", "needs 2" in (err('proc f(a,b) { dot (0,0) }\nf(1)') or ""), err('proc f(a,b) { dot (0,0) }\nf(1)'))
 check("proc locals do not leak", "unknown" in (err('proc f(a) { q = a*2\n dot (q,0) }\nf(1)\ndot (q,0)') or ""))
 r = ok('''let total = 0

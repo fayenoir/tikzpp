@@ -6,7 +6,7 @@
 %% \usepackage[uncompressed]{tikzpp}      level 0: no compression, fastest
 %% other options: nocache  noforms  exe  cachedir=<folder>
 \NeedsTeXFormat{LaTeX2e}
-\ProvidesPackage{tikzpp}[2026/12/26 v0.3.0 TikZ++: fast vector graphics with a C++ engine (LuaLaTeX)]
+\ProvidesPackage{tikzpp}[2026/12/29 v0.4.0 TikZ++: fast vector graphics with a C++ engine (LuaLaTeX)]
 
 \ifx\directlua\undefined
   \PackageError{tikzpp}{TikZ++ needs LuaLaTeX}{Compile this document with lualatex.}
@@ -52,6 +52,12 @@
 
 %% \tikzppfile[n=5]{drawing.fd}
 \newcommand\tikzppfile[2][]{\leavevmode\directlua{tikzpp.drawfile([==[\detokenize{#2}]==], [==[\detokenize{#1}]==])}}
+
+%% Beamer: \tikzppsteps{3} makes the frame run three overlays; inside the drawing, `slide` is the
+%% current overlay and `step 2 { ... }` shows its content from overlay 2 on (the drawing option steps=3 does the same)
+\newcommand\tikzppsteps[1]{}
+\newcommand\tikzpp@stepsbeamer[1]{\only<#1>{}}
+\AtBeginDocument{\ifdefined\beamer@slideinframe\let\tikzppsteps\tikzpp@stepsbeamer\fi}
 
 \newcommand\tikzppinfo{\directlua{tikzpp.info()}}
 \newcommand\tikzppclearcache{\directlua{tikzpp.clearcache()}}

@@ -28,12 +28,23 @@
 #include <unordered_map>
 #include <vector>
 
-#define FD_VERSION "0.3.0"
+#define FD_VERSION "0.4.0"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 namespace fd {
+
+static size_t g_stackBudget = 400000;  // bytes of C++ stack the engine may use; raised when it runs on its own thread
 
 // Source positions are encoded as (file index << FILE_SHIFT) | line so that an
 // error inside an included file names that file.
@@ -328,7 +339,7 @@ static std::vector<Tok> lex(const std::string& src, int line0 = 1) {
       else if (ch == '|' && d == '|') code = '|';
       if (code) { push(T_PUNCT, "", 0, code); i += 2; continue; }
     }
-    if (ch && strchr("(),={}:+-*/^![]<>.%", ch)) { push(T_PUNCT, "", 0, ch); i++; continue; }
+    if (ch && strchr("(),={}:+-*/^![]<>.%?", ch)) { push(T_PUNCT, "", 0, ch); i++; continue; }
     throw Error{std::string("unexpected character '") + ch + "'", line};
   }
   push(T_NL);
@@ -340,10 +351,10 @@ static std::vector<Tok> lex(const std::string& src, int line0 = 1) {
 enum Op : uint8_t {
   O_CONST, O_VAR, O_ADD, O_SUB, O_MUL, O_DIV, O_MOD, O_POW, O_NEG, O_NOT,
   O_LT, O_LE, O_GT, O_GE, O_EQ, O_NE, O_AND, O_OR, O_F1, O_F2, O_F3,
-  O_AT, O_LEN, O_AGG, O_USER, O_NODE, O_STRLEN
+  O_AT, O_LEN, O_AGG, O_USER, O_NODE, O_STRLEN, O_TERN, O_JZ, O_JMP, O_CALLP, O_AT2, O_AGG2
 };
 struct Instr { uint8_t op; int a; int b; double v; };
-struct Code { std::vector<Instr> ins; bool isConst = false; double cval = 0; };
+struct Code { std::vector<Instr> ins; bool isConst = false; double cval = 0; bool hasJump = false; };
 
 enum { F_SIN, F_COS, F_TAN, F_ASIN, F_ACOS, F_ATAN, F_SINH, F_COSH, F_TANH, F_EXP, F_LN, F_LOG, F_SQRT,
        F_ABS, F_FLOOR, F_CEIL, F_ROUND, F_SIGN, F_SIND, F_COSD, F_TAND, F_RAD, F_DEG, F_FRACT, F_SQ, F_CBRT,
@@ -360,9 +371,11 @@ static const struct { const char* n; int id; } F2T[] = {
 enum { H_CLAMP, H_LERP, H_SELECT, H_SMOOTH };
 static const struct { const char* n; int id; } F3T[] = {
     {"clamp", H_CLAMP}, {"lerp", H_LERP}, {"select", H_SELECT}, {"smoothstep", H_SMOOTH}};
-enum { A_LEN, A_SUM, A_MEAN, A_MIN, A_MAX };
+enum { A_LEN, A_SUM, A_MEAN, A_MIN, A_MAX, A_PROD, A_VAR, A_STD, A_MEDIAN, A_NORM, A_ROWS, A_COLS, A_DET, A_TRACE, A_DOT };
 static const struct { const char* n; int id; } AGT[] = {
-    {"len", A_LEN}, {"sum", A_SUM}, {"mean", A_MEAN}, {"amin", A_MIN}, {"amax", A_MAX}};
+    {"len", A_LEN}, {"sum", A_SUM}, {"mean", A_MEAN}, {"amin", A_MIN}, {"amax", A_MAX}, {"prod", A_PROD},
+    {"variance", A_VAR}, {"stddev", A_STD}, {"median", A_MEDIAN}, {"norm", A_NORM}, {"rows", A_ROWS}, {"cols", A_COLS},
+    {"det", A_DET}, {"trace", A_TRACE}, {"dot", A_DOT}};
 
 static inline bool truthy(double x) { return x == x && x != 0; }
 static inline bool approxEq(double a, double b) {
@@ -477,6 +490,7 @@ static double constEval(const ENode* n) {
     case O_CONST: return n->v;
     case O_NEG: return -constEval(n->k[0].get());
     case O_NOT: return truthy(constEval(n->k[0].get())) ? 0 : 1;
+    case O_TERN: return truthy(constEval(n->k[0].get())) ? constEval(n->k[1].get()) : constEval(n->k[2].get());
     case O_F1: return f1(n->a, constEval(n->k[0].get()));
     case O_F2: return f2(n->a, constEval(n->k[0].get()), constEval(n->k[1].get()));
     case O_F3: return f3(n->a, constEval(n->k[0].get()), constEval(n->k[1].get()), constEval(n->k[2].get()));
@@ -485,11 +499,19 @@ static double constEval(const ENode* n) {
 }
 
 // ================================================================ AST types
-struct Arr { int arity = 1; std::vector<double> d; };  // arity 1 numbers, 2 points, 3 points in space
+struct Arr { int arity = 1; int cols = 0; std::vector<double> d; };  // cols > 0: a matrix (row-major, cols per row)  // arity 1 numbers, 2 points, 3 points in space
 struct UFunc { std::vector<int> params; Code body; };
 
+struct ArrSpec;
+struct Loop { int var = -1, srcArr = -1, srcArity = 1; Code from, to, step; bool hasStep = false; };
 struct ArrSpec {
-  int kind = 0;  // 0 list, 1 comprehension, 2 range, 3 linspace, 4 copy
+  int kind = 0;  // 0 list, 1 comprehension, 2 range, 3 linspace, 4 copy, 5 csv, 6 matrix (rows), 7 array function
+  int dim = 1;             // 2 for matrices
+  std::vector<Loop> loops; // comprehension clauses: for i in a..b for j in c..d (nested loops)
+  std::vector<std::shared_ptr<ArrSpec>> rows;  // kind 6: one spec per row, or (with loops) the row template
+  int fn = -1;             // kind 7
+  std::vector<int> fnArr;
+  std::vector<Code> fnNum;
   int arity = 1;
   std::vector<Code> e;     // list: flattened elements; comprehension: one expr per component
   int var = -1;            // comprehension variable (number slot, or point-alias array slot)
@@ -533,7 +555,7 @@ struct ColorSpec {
 };
 
 enum { K_COLOR, K_FILL, K_FILLFLAG, K_LW, K_TIP, K_OPACITY, K_FILLOP, K_STROKEOP, K_CAP, K_JOIN, K_DASH,
-       K_DASHKIND, K_ARROWS, K_EVENODD, K_ANGLE, K_TCOLOR };
+       K_DASHKIND, K_ARROWS, K_EVENODD, K_ANGLE, K_TCOLOR, K_HEAD };
 struct StyleOp { uint8_t key = 0; ColorSpec col; Code c; int iv = 0; std::vector<Code> list; };
 
 enum { X_R, X_RX, X_RY, X_STEP, X_STEPX, X_STEPY, X_SAMPLES, X_DIST, X_FONT, X_CLOSE, X_PIE, X_AREA, X_ABOVE,
@@ -548,6 +570,9 @@ enum { X_R, X_RX, X_RY, X_STEP, X_STEPX, X_STEPY, X_SAMPLES, X_DIST, X_FONT, X_C
        // images and 3D
        X_CMAP, X_VMIN, X_VMAX, X_PIXW, X_PIXH, X_SMOOTHIMG, X_WIRE, X_SHADE, X_NSAMP, X_NU, X_NV, X_AMB, X_ZLO, X_ZHI,
        X_XLIM, X_YLIM, X_ZLIM, X_FROM, X_TO, X_ITER,
+       // plots and media (0.4)
+       X_LEVELS, X_Y0, X_STEPS, X_COLORBAR, X_LEN, X_ALT,
+       X_HIDDEN, X_SHADOW, X_GROUND, X_SPEC, X_EXACT,
        X_COUNT };
 struct ExDef { int id; char type; const char* name; };
 // type: n number, f flag, s string (literal or text variable)
@@ -571,7 +596,10 @@ static const ExDef EXD[] = {
     {X_CMAP, 's', "cmap"}, {X_VMIN, 'n', "vmin"}, {X_VMAX, 'n', "vmax"}, {X_PIXW, 'n', "pixw"}, {X_PIXH, 'n', "pixh"},
     {X_SMOOTHIMG, 'f', "interpolate"}, {X_WIRE, 'f', "wire"}, {X_SHADE, 'f', "shade"}, {X_NSAMP, 'n', "n"},
     {X_NU, 'n', "nu"}, {X_NV, 'n', "nv"}, {X_AMB, 'n', "ambient"}, {X_ZLO, 'n', "zmin"}, {X_ZHI, 'n', "zmax"},
-    {X_XLIM, 'r', "xlim"}, {X_YLIM, 'r', "ylim"}, {X_ZLIM, 'r', "zlim"}, {X_ITER, 'n', "iter"}};
+    {X_XLIM, 'r', "xlim"}, {X_YLIM, 'r', "ylim"}, {X_ZLIM, 'r', "zlim"}, {X_ITER, 'n', "iter"},
+    {X_LEVELS, 'n', "levels"}, {X_Y0, 'n', "y0"}, {X_STEPS, 'n', "steps"}, {X_COLORBAR, 'f', "colorbar"},
+    {X_LEN, 'n', "len"}, {X_ALT, 's', "alt"},
+    {X_HIDDEN, 'f', "hidden"}, {X_SHADOW, 'f', "shadow"}, {X_GROUND, 'n', "ground"}, {X_SPEC, 'n', "spec"}, {X_EXACT, 'f', "exact"}};
 struct TPart {
   std::string lit;
   bool isExpr = false;
@@ -592,7 +620,10 @@ enum SK : uint8_t {
   // language
   SK_LETSTR, SK_LETSTRARR, SK_LETPT, SK_PRINT, SK_WHILE, SK_BREAK, SK_CONTINUE, SK_BLOCK, SK_CSV, SK_SEED,
   // diagrams, charts, images, 3D
-  SK_NODE, SK_CHART, SK_SERIES, SK_IMAGE, SK_CAMERA, SK_LIGHT, SK_SURFACE, SK_SOLID, SK_PARAM3, SK_AXES3
+  SK_NODE, SK_CHART, SK_SERIES, SK_IMAGE, SK_CAMERA, SK_LIGHT, SK_SURFACE, SK_SOLID, SK_PARAM3, SK_AXES3,
+  // procedures with a call stack, element assignment
+  SK_CALL, SK_RETURN, SK_SETELEM, SK_PUSH,
+  SK_PICTURE, SK_ALT, SK_MESH
 };
 struct Stmt {
   uint8_t k = SK_NOP;
@@ -647,6 +678,7 @@ struct Style {
   int nd = 0;
   int cap = -1, join = 1;  // cap -1 = automatic (round for dotted lines)
   int arrows = 0;          // bit 0 start, bit 1 end
+  int headKind = 0;        // 0 notched, 1 latex, 2 stealth, 3 open, 4 diamond, 5 dot, 6 bar
   double tip = 0;
   double fa = 1, sa = 1;   // fill / stroke opacity
   Color tcolor;            // text colour (nodes, chart labels)
@@ -663,6 +695,8 @@ class Engine {
   }
   std::string fileName(int idx) const { return idx >= 0 && (size_t)idx < fileNames_.size() ? fileNames_[(size_t)idx] : std::string(); }
   Result run() {
+    char stackMarker = 0;
+    stackBase_ = &stackMarker;
     seedExternals();
     parseProgram();
     deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(20);
@@ -681,6 +715,7 @@ class Engine {
     }
     resetState();
     for (const Stmt& s : prog_) { exec(s); if (ctl_) ctl_ = 0; }
+    flushScene();
     return finish();
   }
 
@@ -693,7 +728,7 @@ class Engine {
   const std::vector<Tok>* T = nullptr;
   size_t p = 0;
   int depth = 0, nest_ = 0, edepth_ = 0;
-  struct Sym { bool arr; int slot; int arity; int kind = 0; };  // kind: 0 number/array, 2 text, 3 text list, 4 node
+  struct Sym { bool arr; int slot; int arity; int kind = 0; int dim = 1; };  // kind: 0 number/array, 2 text, 3 text list, 4 node
   std::unordered_map<std::string, Sym> syms_;
   int nvars_ = 0, narrs_ = 0;
   std::vector<int> arrArity_;
@@ -779,8 +814,8 @@ class Engine {
         "line", "path", "poly", "spline", "rect", "circle", "ellipse", "arc", "bezier", "ngon", "star", "dot",
         "text", "grid", "axes", "plot", "param", "let", "def", "style", "set", "with", "unit", "size", "view",
         "margin", "precision", "repeat", "for", "if", "else", "move", "turn", "zoom", "clip", "include", "default",
-        "print", "proc", "while", "break", "continue", "node", "chart", "image", "camera", "light", "surface",
-        "solid", "param3", "axes3", "seed", "tikzpp", "end"};
+        "print", "proc", "while", "break", "continue", "node", "chart", "image", "camera", "light", "surface", "mesh",
+        "solid", "param3", "axes3", "seed", "tikzpp", "end", "return", "push", "picture", "alt", "step", "graph"};
     return c.count(n) > 0;
   }
   bool atExpr() const {
@@ -790,7 +825,7 @@ class Engine {
     if (t.t == T_ID) {
       const Tok& n = pk1();
       if (n.t == T_PUNCT && n.c == '=') return false;
-      if (n.t == T_PUNCT && n.c == '(') return isBuiltinFn(t.s) || funcIdx_.count(t.s) > 0;
+      if (n.t == T_PUNCT && n.c == '(') return isBuiltinFn(t.s) || funcIdx_.count(t.s) > 0 || procs_.count(t.s) > 0;
       auto sy = syms_.find(t.s);
       if (sy != syms_.end()) {
         if (sy->second.kind == 2 || sy->second.kind == 3) return false;
@@ -819,6 +854,17 @@ class Engine {
     std::vector<NP> k;
     k.push_back(std::move(a));
     return mkN(op, 0, 0, std::move(k), true);
+  }
+  NP pTern() {
+    NP c = pOr();
+    if (!isP('?')) return c;
+    p++;
+    NP a = pTern();
+    need(':');
+    NP b = pTern();
+    std::vector<NP> k;
+    k.push_back(std::move(c)); k.push_back(std::move(a)); k.push_back(std::move(b));
+    return mkN(O_TERN, 0, 0, std::move(k), true);
   }
   NP pOr() {
     DG g(edepth_, pk().line);
@@ -896,9 +942,17 @@ class Engine {
     int field = -1;
     if (isP('[')) {
       p++; depth++;
-      k.push_back(pOr());
+      k.push_back(pTern());
       depth--;
       need(']');
+      if (s.dim == 2 && isP('[')) {  // matrix element M[i][j]
+        p++; depth++;
+        k.push_back(pTern());
+        depth--;
+        need(']');
+        return mkN(O_AT2, s.slot, 0, std::move(k), false);
+      }
+      if (s.dim == 2) throw Error{"'" + name + "' is a matrix: use " + name + "[i][j]", line};
       if (isP('.')) { p++; field = fieldOf(); }
       if (s.arity == 1 && field >= 0) throw Error{"'" + name + "' holds numbers, not points", line};
       if (s.arity >= 2 && field < 0) throw Error{"'" + name + "[i]' is a point: use " + name + "[i].x or .y", line};
@@ -919,7 +973,7 @@ class Engine {
     if (t.t == T_NUM) { p++; return mkConst(t.v); }
     if (t.t == T_PUNCT && t.c == '(') {
       p++; depth++;
-      NP e = pOr();
+      NP e = pTern();
       depth--;
       need(')');
       return e;
@@ -927,7 +981,7 @@ class Engine {
     if (t.t == T_ID) {
       std::string name = t.s;
       p++;
-      if (isP('(')) return pCall(name, line);
+      if (isP('(')) { if (procs_.count(name)) return pProcCallExpr(name, line); return pCall(name, line); }
       auto it = syms_.find(name);
       if (it != syms_.end()) {
         if (it->second.kind >= 2) return specialAtom(it->second, name, line);
@@ -959,6 +1013,19 @@ class Engine {
       if (a.id != A_LEN && it->second.arity != 1) throw Error{"'" + name + "' works on number arrays", line};
       int slot = it->second.slot;
       p++;
+      if (a.id == A_DOT) {
+        need(',');
+        auto it2 = pk().t == T_ID ? syms_.find(pk().s) : syms_.end();
+        if (it2 == syms_.end() || !it2->second.arr || it2->second.arity != 1) throw Error{"dot(a, b) needs two lists of numbers", line};
+        int slot2 = it2->second.slot;
+        p++;
+        depth--;
+        need(')');
+        NP nd = mkN(O_AGG2, A_DOT, slot, std::vector<NP>(), false);
+        nd->v = (double)slot2;
+        return nd;
+      }
+      if ((a.id == A_DET || a.id == A_TRACE) && it->second.dim != 2) throw Error{"'" + name + "' needs a matrix", line};
       depth--;
       need(')');
       if (a.id == A_LEN) return mkN(O_LEN, slot, 0, std::vector<NP>(), false);
@@ -966,8 +1033,8 @@ class Engine {
     }
     std::vector<NP> a;
     if (!isP(')')) {
-      a.push_back(pOr());
-      while (isP(',')) { p++; a.push_back(pOr()); }
+      a.push_back(pTern());
+      while (isP(',')) { p++; a.push_back(pTern()); }
     }
     depth--;
     need(')');
@@ -1005,8 +1072,23 @@ class Engine {
       mx = std::max(mx, cur);
       return;
     }
+    if (n->op == O_TERN) {
+      emit(n->k[0].get(), c, cur, mx);
+      size_t jz = c.ins.size();
+      c.ins.push_back(Instr{O_JZ, 0, 0, 0});
+      cur--;
+      emit(n->k[1].get(), c, cur, mx);
+      size_t jm = c.ins.size();
+      c.ins.push_back(Instr{O_JMP, 0, 0, 0});
+      cur--;
+      c.ins[jz].a = (int)c.ins.size();
+      emit(n->k[2].get(), c, cur, mx);
+      c.ins[jm].a = (int)c.ins.size();
+      c.hasJump = true;
+      return;
+    }
     for (auto& ch : n->k) emit(ch.get(), c, cur, mx);
-    c.ins.push_back(Instr{n->op, n->a, n->b, 0});
+    c.ins.push_back(Instr{n->op, n->a, n->b, n->op == O_AGG2 ? n->v : 0});
     cur = cur - (int)n->k.size() + 1;
     mx = std::max(mx, cur);
   }
@@ -1020,7 +1102,7 @@ class Engine {
   }
   Code expr() {
     int ln = pk().line;
-    NP n = pOr();
+    NP n = pTern();
     return compile(n, ln);
   }
   Code exprWhole() {
@@ -1111,37 +1193,63 @@ class Engine {
     size_t f = findFor();
     if (f != (size_t)-1) {
       size_t p0 = p;
-      p = f + 1;
-      std::string v = ident();
-      if (!isId("in")) perr("expected 'in' in the comprehension");
-      p++;
+      p = f;
       sp->kind = 1;
-      Scope sc;
-      bool srcIsArr = false;
-      if (pk().t == T_ID) {
-        auto it = syms_.find(pk().s);
-        if (it != syms_.end() && it->second.arr && !(pk1().t == T_PUNCT && (pk1().c == '[' || pk1().c == '.'))) {
-          srcIsArr = true;
-          sp->srcArr = it->second.slot;
-          sp->srcArity = it->second.arity;
-          p++;
-        }
-      }
-      if (!srcIsArr) {
-        sp->from = expr();
-        if (pk().t != T_DOTS) perr("expected '..' like [f(i) for i in 0..9]");
+      std::vector<Scope> scs;
+      scs.reserve(8);
+      while (isId("for")) {
         p++;
-        sp->to = expr();
-        if (isId("step")) { p++; sp->step = expr(); sp->hasStep = true; }
+        if (scs.size() >= 8) perr("at most 8 'for' clauses in one comprehension");
+        std::string v = ident();
+        if (!isId("in")) perr("expected 'in' in the comprehension");
+        p++;
+        Loop L;
+        bool srcIsArr = false;
+        if (pk().t == T_ID) {
+          auto it = syms_.find(pk().s);
+          if (it != syms_.end() && it->second.arr && !(pk1().t == T_PUNCT && (pk1().c == '[' || pk1().c == '.'))) {
+            if (it->second.dim == 2) perr("a matrix is walked with two ranges: [M[i][j] for i in 0..rows(M)-1 for j in 0..cols(M)-1]");
+            srcIsArr = true;
+            L.srcArr = it->second.slot;
+            L.srcArity = it->second.arity;
+            p++;
+          }
+        }
+        if (!srcIsArr) {
+          L.from = expr();
+          if (pk().t != T_DOTS) perr("expected '..' like [f(i) for i in 0..9]");
+          p++;
+          L.to = expr();
+          if (isId("step")) { p++; L.step = expr(); L.hasStep = true; }
+        }
+        scs.emplace_back();
+        L.var = (srcIsArr && L.srcArity >= 2) ? pushArrAlias(v, L.srcArity, scs.back()) : pushVar(v, scs.back());
+        sp->loops.push_back(L);
       }
-      sp->var = (srcIsArr && sp->srcArity >= 2) ? pushArrAlias(v, sp->srcArity, sc) : pushVar(v, sc);
       if (isId("if")) { p++; sp->filter = expr(); sp->hasFilter = true; }
       size_t endp = p;
       p = p0;
-      parseElem(*sp, true);
+      if (isP('[')) {  // [[g(i,j) for j in ...] for i in ...]: a matrix, one row per outer step
+        sp->kind = 6;
+        sp->dim = 2;
+        sp->rows.push_back(parseArrayLit());
+      } else parseElem(*sp, true);
       if (p != f) perr("unexpected '" + tokText(pk()) + "' before 'for'");
       p = endp;
-      popVar(sc);
+      for (size_t i = scs.size(); i-- > 0;) popVar(scs[i]);
+      need(']');
+      depth--;
+      return sp;
+    }
+    if (isP('[')) {  // matrix literal: [[1,2],[3,4]]
+      sp->kind = 6;
+      sp->dim = 2;
+      for (;;) {
+        if (!isP('[')) perr("a matrix is a list of rows like [[1,2],[3,4]]");
+        sp->rows.push_back(parseArrayLit());
+        if (isP(',')) { p++; if (isP(']')) break; continue; }
+        break;
+      }
       need(']');
       depth--;
       return sp;
@@ -1181,6 +1289,7 @@ class Engine {
       return sp;
     }
     if (isId("csv") && pk1().t == T_PUNCT && pk1().c == '(') return parseCsvCall(false);
+    if (pk().t == T_ID && pk1().t == T_PUNCT && pk1().c == '(') { if (auto af = tryParseArrayFn()) return af; }
     if (pk().t == T_ID && pk1().t == T_PUNCT && pk1().c == '(' && (pk().s == "linspace" || pk().s == "range")) {
       std::string nm = pk().s;
       p += 2;
@@ -1348,6 +1457,7 @@ class Engine {
 
   // ------------------------------------------------------------- options
   typedef std::bitset<128> Mask;
+  static_assert(X_COUNT <= 128, "too many options for the option mask");
   static Mask bit(int id) { Mask m; m.set((size_t)id); return m; }
   Template strTemplate(int line) {  // a "string" or the name of a text variable
     if (pk().t == T_STR) { Template t = parseTemplate(pk().s, line); p++; return t; }
@@ -1462,6 +1572,12 @@ class Engine {
       else if (k == "dotted") { op.key = K_DASHKIND; op.iv = 2; }
       else if (k == "dashdot") { op.key = K_DASHKIND; op.iv = 3; }
       else if (k == "arrow") { op.key = K_ARROWS; op.iv = 2; }
+      else if (k == "latex") { op.key = K_HEAD; op.iv = 1; }
+      else if (k == "stealth") { op.key = K_HEAD; op.iv = 2; }
+      else if (k == "openhead") { op.key = K_HEAD; op.iv = 3; }
+      else if (k == "diamondhead") { op.key = K_HEAD; op.iv = 4; }
+      else if (k == "dothead") { op.key = K_HEAD; op.iv = 5; }
+      else if (k == "barhead") { op.key = K_HEAD; op.iv = 6; }
       else isStyleFlag = false;
       if (isStyleFlag) { o.ops.push_back(std::move(op)); continue; }
       auto sd = styleDefs_.find(k);
@@ -1547,13 +1663,13 @@ class Engine {
       Mask al = cmd == "line" || cmd == "path" ? (bit(X_CLOSE) | lineExtraMask()) : cmd == "spline" ? (bit(X_CLOSED) | bit(X_TENSION)) : Mask();
       parseOpts(s.opt, al);
     } else if (cmd == "rect") {
-      hasEligible_ = true;
+      markEligible();
       s.k = SK_RECT;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'rect' needs 2 corner points");
       parseOpts(s.opt, bit(X_R));
     } else if (cmd == "circle") {
-      hasEligible_ = true;
+      markEligible();
       s.k = SK_CIRCLE;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'circle' needs a centre point");
@@ -1561,7 +1677,7 @@ class Engine {
       parseOpts(s.opt, bit(X_R));
       if (s.num.empty() && !hasEx(s.opt, X_R)) perr("'circle' needs a radius: circle (0,0) 1");
     } else if (cmd == "ellipse") {
-      hasEligible_ = true;
+      markEligible();
       s.k = SK_ELLIPSE;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'ellipse' needs a centre point");
@@ -1582,7 +1698,7 @@ class Engine {
       parsePts(s.pts);
       parseOpts(s.opt, Mask());
     } else if (cmd == "ngon" || cmd == "star") {
-      hasEligible_ = true;
+      markEligible();
       s.k = cmd == "ngon" ? SK_NGON : SK_STAR;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'" + cmd + "' needs a centre point");
@@ -1637,6 +1753,17 @@ class Engine {
       out.push_back(std::move(s));
       return;
     }
+    if (pk1().t == T_PUNCT && pk1().c == '[' && !isCommand(cmd)) {
+      auto sit = syms_.find(cmd);
+      if (sit != syms_.end() && sit->second.arr) {
+        p++;
+        parseElemAssign(s, sit->second, cmd);
+        endStmt();
+        out.push_back(std::move(s));
+        return;
+      }
+    }
+    if (!procs_.count(cmd) && !syms_.count(cmd)) loadStdlib(cmd, s.line);
     auto pcall = procs_.find(cmd);
     if (pcall != procs_.end()) {
       p++;
@@ -1657,7 +1784,7 @@ class Engine {
     } else if (parseShape(cmd, s)) {
       // done
     } else if (cmd == "dot") {
-      hasEligible_ = true;
+      markEligible();
       s.k = SK_DOT;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'dot' needs a point");
@@ -1668,6 +1795,20 @@ class Engine {
       if (s.pts.size() != 1) perr("'text' needs one point");
       s.tmpl = strTemplate(pk().line);
       parseOpts(s.opt, bit(X_ABOVE) | bit(X_BELOW) | bit(X_LEFT) | bit(X_RIGHT) | bit(X_DIST) | bit(X_FONT) | bit(X_ROT) | bit(X_WIDTH));
+    } else if (cmd == "picture") {
+      // picture "photo.png" (x, y) width [height]: a PNG/JPG/PDF placed by LuaTeX (colour, transparency kept)
+      s.k = SK_PICTURE;
+      s.tmpl = strTemplate(pk().line);
+      parsePts(s.pts);
+      if (s.pts.size() != 1) perr("'picture' needs one point: picture \"file.png\" (x, y) width");
+      if (!atExpr()) perr("'picture' needs a width after the point, e.g. picture \"file.png\" (3, 2) 4");
+      s.num.push_back(expr());
+      if (atExpr() && !isP('(')) s.num.push_back(expr());
+      parseOpts(s.opt, bit(X_ABOVE) | bit(X_BELOW) | bit(X_LEFT) | bit(X_RIGHT) | bit(X_DIST) | bit(X_ROT) | bit(X_ALT));
+    } else if (cmd == "alt") {
+      // alt "description": alternative text for the whole drawing (PDF accessibility)
+      s.k = SK_ALT;
+      s.tmpl = strTemplate(pk().line);
     } else if (cmd == "grid" || cmd == "axes") {
       s.k = cmd == "grid" ? SK_GRID : SK_AXES;
       for (int i = 0; i < 4; i++) {
@@ -1709,6 +1850,8 @@ class Engine {
       p = endp;
       s.num.push_back(a); s.num.push_back(b);
       parseOpts(s.opt, bit(X_SAMPLES) | bit(X_YMIN) | bit(X_YMAX));
+    } else if (cmd == "push") {
+      parsePush(s);
     } else if (cmd == "let") {
       parseLet(s);
     } else if (cmd == "def") {
@@ -1740,7 +1883,7 @@ class Engine {
       parseChart(s);
     } else if (cmd == "image") {
       parseImage(s);
-    } else if (cmd == "camera" || cmd == "light" || cmd == "surface" || cmd == "solid" || cmd == "param3" || cmd == "axes3") {
+    } else if (cmd == "camera" || cmd == "light" || cmd == "surface" || cmd == "mesh" || cmd == "solid" || cmd == "param3" || cmd == "axes3") {
       parse3d(cmd, s);
     } else if (cmd == "style") {
       std::string name = ident();
@@ -1790,6 +1933,7 @@ class Engine {
         auto it = syms_.find(an);
         if (it == syms_.end() || !it->second.arr) throw Error{"'" + an + "' is not an array", line};
         s.k = SK_FOREACH;
+        hasLoops_ = true;
         s.arr = it->second.slot;
         Scope sc;
         s.slot = it->second.arity >= 2 ? pushArrAlias(v, it->second.arity, sc) : pushVar(v, sc);
@@ -1803,11 +1947,27 @@ class Engine {
         s.num.push_back(exprWhole());
         if (isId("step")) { p++; s.num.push_back(exprWhole()); }
         s.k = SK_REPEAT;
+        hasLoops_ = true;
         Scope sc;
         s.slot = pushVar(v, sc);
         parseBody(s.body);
         popVar(sc);
       }
+    } else if (cmd == "step") {
+      // step 2 { ... } shows the block from Beamer overlay 2 on; step 2..3 { ... } only on overlays 2 and 3
+      s.k = SK_IF;
+      if (!atExpr()) perr("'step' needs an overlay number, e.g. step 2 { ... } or step 2..3 { ... }");
+      NP lo = pTern();
+      NP slideVar = mkN(O_VAR, syms_.at("slide").slot, 0, std::vector<NP>(), false);
+      NP cnd = bin(O_GE, std::move(slideVar), std::move(lo));
+      if (pk().t == T_DOTS) {
+        p++;
+        NP hi = pTern();
+        NP slideVar2 = mkN(O_VAR, syms_.at("slide").slot, 0, std::vector<NP>(), false);
+        cnd = bin(O_AND, std::move(cnd), bin(O_LE, std::move(slideVar2), std::move(hi)));
+      }
+      s.cond = compile(cnd, s.line);
+      parseBody(s.body);
     } else if (cmd == "if") {
       parseIf(s);
     } else if (cmd == "else") {
@@ -1926,21 +2086,55 @@ class Engine {
       rerr("index " + std::to_string(shown) + " is out of range (array has " + std::to_string(n) + " elements)");
     return (size_t)i;
   }
+  double dotProduct(const Arr& A, const Arr& B) const {
+    if (A.d.size() != B.d.size()) rerr("dot needs two lists of the same length");
+    double s = 0;
+    for (size_t i = 0; i < A.d.size(); i++) s += A.d[i] * B.d[i];
+    return s;
+  }
   double aggregate(int op, const Arr& A) const {
     const std::vector<double>& d = A.d;
-    if (d.empty()) return op == A_SUM ? 0 : NAN;
-    double r = d[0], s = 0;
-    for (double v : d) { s += v; if (op == A_MIN && v < r) r = v; if (op == A_MAX && v > r) r = v; }
+    if (op == A_ROWS) return A.cols > 0 ? (double)(d.size() / (size_t)A.cols) : (double)d.size();
+    if (op == A_COLS) return A.cols > 0 ? (double)A.cols : (d.empty() ? 0.0 : 1.0);
+    if (op == A_DET) return matDet(A);
+    if (op == A_TRACE) {
+      size_t r = A.cols > 0 ? d.size() / (size_t)A.cols : d.size(), c = A.cols > 0 ? (size_t)A.cols : 1;
+      if (r != c) rerr("trace needs a square matrix");
+      double t = 0;
+      for (size_t i = 0; i < r; i++) t += d[i * c + i];
+      return t;
+    }
+    if (d.empty()) return (op == A_SUM || op == A_NORM) ? 0 : (op == A_PROD ? 1 : NAN);
+    double r = d[0], s = 0, pr = 1, sq = 0;
+    for (double v : d) { s += v; pr *= v; sq += v * v; if (op == A_MIN && v < r) r = v; if (op == A_MAX && v > r) r = v; }
     if (op == A_SUM) return s;
+    if (op == A_PROD) return pr;
+    if (op == A_NORM) return std::sqrt(sq);
     if (op == A_MEAN) return s / (double)d.size();
+    if (op == A_VAR || op == A_STD) {
+      double m = s / (double)d.size(), v2 = 0;
+      for (double v : d) v2 += (v - m) * (v - m);
+      v2 /= (double)d.size();
+      return op == A_VAR ? v2 : std::sqrt(v2);
+    }
+    if (op == A_MEDIAN) {
+      std::vector<double> t = d;
+      std::sort(t.begin(), t.end());
+      size_t n = t.size();
+      return n % 2 ? t[n / 2] : 0.5 * (t[n / 2 - 1] + t[n / 2]);
+    }
     return r;
   }
   double eval(const Code& c) {
     if (c.isConst) return c.cval;
     double st[64];
     int sp = 0;
-    for (const Instr& in : c.ins) {
+    const size_t nins = c.ins.size();
+    for (size_t ip = 0; ip < nins;) {
+      const Instr& in = c.ins[ip++];
       switch (in.op) {
+        case O_JZ: if (!truthy(st[--sp])) ip = (size_t)in.a; break;
+        case O_JMP: ip = (size_t)in.a; break;
         case O_CONST: st[sp++] = in.v; break;
         case O_VAR: st[sp++] = vars_[(size_t)in.a]; break;
         case O_NEG: st[sp - 1] = -st[sp - 1]; break;
@@ -1961,6 +2155,23 @@ class Engine {
         case O_LEN: st[sp++] = in.b == 1 ? (double)strArrs_[(size_t)in.a].size() : (double)arrLen(arrs_[(size_t)in.a]); break;
         case O_NODE: st[sp - 1] = nodeField(in.a, in.b, st[sp - 1]); break;
         case O_AGG: st[sp++] = aggregate(in.a, arrs_[(size_t)in.b]); break;
+        case O_AGG2: st[sp++] = dotProduct(arrs_[(size_t)in.b], arrs_[(size_t)(int)in.v]); break;
+        case O_AT2: {
+          const Arr& A = arrs_[(size_t)in.a];
+          if (A.cols <= 0) rerr("the matrix is empty");
+          size_t rows = A.d.size() / (size_t)A.cols;
+          size_t i = matIdx(st[sp - 2], rows, "row"), j = matIdx(st[sp - 1], (size_t)A.cols, "column");
+          sp--;
+          st[sp - 1] = A.d[i * (size_t)A.cols + j];
+          break;
+        }
+        case O_CALLP: {
+          int n = in.b;
+          double r = callValueProc(in.a, st + sp - n, n);
+          sp -= n;
+          st[sp++] = r;
+          break;
+        }
         case O_USER: {
           const UFunc& f = funcs_[(size_t)in.a];
           int n = in.b;
@@ -1983,41 +2194,66 @@ class Engine {
 
   void buildArr(const ArrSpec& s, Arr& out) {
     std::vector<double> d;
+    out.cols = 0;
     const size_t kMaxN = 20000000;
     switch (s.kind) {
       case 0:
         for (const Code& c : s.e) d.push_back(eval(c));
         break;
       case 1: {
+        if (s.loops.size() == 1 && s.loops[0].srcArr < 0 && !s.hasFilter && s.e.size() == 1 && s.arity == 1) {
+          const Loop& L = s.loops[0];
+          double a = eval(L.from), b = eval(L.to), st = L.hasStep ? eval(L.step) : 1;
+          if (!fin(a) || !fin(b) || !fin(st) || st == 0) rerr("bad range in the comprehension");
+          double nn = std::floor((b - a) / st + 1e-9) + 1;
+          if (nn < 1) break;
+          if (nn > 2e7) rerr("array is too large");
+          size_t n = (size_t)nn;
+          tickWork((long long)n / 16 + 1);
+          std::vector<double> xs(n);
+          for (size_t q = 0; q < n; q++) xs[q] = a + (double)q * st;  // same arithmetic as the loop form
+          d.resize(n);
+          evalMany(s.e[0], L.var, xs.data(), n, d.data());
+          break;
+        }
         auto one = [&]() {
           if (s.hasFilter && !truthy(eval(s.filter))) return;
           for (const Code& c : s.e) d.push_back(eval(c));
           if (d.size() > kMaxN) rerr("array is too large");
         };
-        if (s.srcArr >= 0) {
-          std::vector<double> src = arrs_[(size_t)s.srcArr].d;
-          size_t n = src.size() / (size_t)s.srcArity;
-          tickWork((long long)n / 8);
-          for (size_t i = 0; i < n; i++) {
-            if (s.srcArity == 1) vars_[(size_t)s.var] = src[i];
-            else {
-              Arr& al = arrs_[(size_t)s.var];
-              size_t ar = (size_t)s.srcArity;
-              al.d.resize(ar);
-              for (size_t q = 0; q < ar; q++) al.d[q] = src[ar * i + q];
-            }
-            one();
-          }
+        runLoops(s, 0, one);
+        break;
+      }
+      case 6: {
+        size_t cols = 0, nrows = 0;
+        bool first = true;
+        auto addRow = [&](Arr& r) {
+          size_t w = r.d.size();
+          if (first) { cols = w; first = false; }
+          else if (w != cols) rerr("matrix rows must all have the same length (got " + std::to_string(w) + " and " + std::to_string(cols) + ")");
+          d.insert(d.end(), r.d.begin(), r.d.end());
+          nrows++;
+          if (d.size() > kMaxN) rerr("array is too large");
+        };
+        if (!s.loops.empty()) {
+          auto one = [&]() {
+            if (s.hasFilter && !truthy(eval(s.filter))) return;
+            Arr r;
+            r.arity = 1;
+            buildArr(*s.rows[0], r);
+            addRow(r);
+          };
+          runLoops(s, 0, one);
         } else {
-          double a = eval(s.from), b = eval(s.to), st = s.hasStep ? eval(s.step) : 1;
-          if (!fin(a) || !fin(b) || !fin(st) || st == 0) rerr("bad range in the comprehension");
-          double nn = std::floor((b - a) / st + 1e-9) + 1;
-          if (nn < 1) break;
-          if (nn > (double)kMaxN) rerr("array is too large");
-          long n = (long)nn;
-          tickWork(n / 8);
-          for (long k = 0; k < n; k++) { if ((k & 16383) == 16383) tickWork(2048); vars_[(size_t)s.var] = a + (double)k * st; one(); }
+          for (const auto& rs : s.rows) { Arr r; r.arity = 1; buildArr(*rs, r); addRow(r); }
         }
+        out.cols = (nrows > 0 && cols > 0) ? (int)cols : 0;
+        break;
+      }
+      case 7: {
+        int cc = 0;
+        arrayFn(s, d, cc);
+        out.cols = cc;
         break;
       }
       case 2: {
@@ -2128,6 +2364,7 @@ class Engine {
           break;
         }
         case K_ARROWS: st.arrows = op.iv; break;
+        case K_HEAD: st.headKind = op.iv; break;
       }
     }
     if (fillFlag && !fillExplicit) { st.fill = st.stroke; st.fillOn = true; st.grad = -1; }
@@ -2349,6 +2586,49 @@ class Engine {
   void head(std::string& out, const Style& st, Pt tip, Pt d, double L) {
     double hw = 0.38 * L;
     Pt n{-d.y, d.x};
+    if (st.headKind >= 3) {  // open barbs, diamond, dot, bar
+      auto P2 = [&](double back, double side) { return Pt{tip.x - back * d.x + side * n.x, tip.y - back * d.y + side * n.y}; };
+      out += "q\n";
+      if (st.sa < 1) { out += '/'; out += gsName(st.sa, st.sa); out += " gs\n"; }
+      rgbOp(out, st.stroke, "rg");
+      rgbOp(out, st.stroke, "RG");
+      out += "1 J 1 j ";
+      nm(out, std::max(0.3, st.lw * 0.99626)); out += " w\n";
+      auto mv = [&](Pt q, const char* op) { nm(out, q.x); out += ' '; nm(out, q.y); out += ' '; out += op; out += ' '; bb(q.x, q.y, 0); };
+      if (st.headKind == 3) {
+        mv(P2(L, hw * 1.15), "m"); mv(tip, "l"); mv(P2(L, -hw * 1.15), "l"); out += "S\n";
+      } else if (st.headKind == 4) {
+        mv(tip, "m"); mv(P2(L * 0.5, hw), "l"); mv(P2(L, 0), "l"); mv(P2(L * 0.5, -hw), "l"); out += "h f\n";
+      } else if (st.headKind == 5) {
+        double r = 0.34 * L, k = 0.5523 * r;
+        Pt c0 = P2(r, 0);
+        auto C = [&](double ax, double ay) { return Pt{c0.x + ax * d.x + ay * n.x, c0.y + ax * d.y + ay * n.y}; };
+        mv(C(r, 0), "m");
+        mv(C(r, k), ""); mv(C(k, r), ""); mv(C(0, r), "c");
+        mv(C(-k, r), ""); mv(C(-r, k), ""); mv(C(-r, 0), "c");
+        mv(C(-r, -k), ""); mv(C(-k, -r), ""); mv(C(0, -r), "c");
+        mv(C(k, -r), ""); mv(C(r, -k), ""); mv(C(r, 0), "c");
+        out += "f\n";
+      } else {
+        mv(P2(0.1 * L, hw * 1.2), "m"); mv(P2(0.1 * L, -hw * 1.2), "l"); out += "S\n";
+      }
+      out += "Q\n";
+      return;
+    }
+    if (st.headKind == 1 || st.headKind == 2) {  // latex: flat base; stealth: deep notch
+      double nb = st.headKind == 1 ? 1.0 : 0.5;
+      Pt b1{tip.x - L * d.x + hw * n.x, tip.y - L * d.y + hw * n.y}, b2{tip.x - L * d.x - hw * n.x, tip.y - L * d.y - hw * n.y};
+      Pt nt{tip.x - nb * L * d.x, tip.y - nb * L * d.y};
+      out += "q\n";
+      if (st.sa < 1) { out += '/'; out += gsName(st.sa, st.sa); out += " gs\n"; }
+      rgbOp(out, st.stroke, "rg");
+      nm(out, tip.x); out += ' '; nm(out, tip.y); out += " m ";
+      nm(out, b1.x); out += ' '; nm(out, b1.y); out += " l ";
+      if (st.headKind == 2) { nm(out, nt.x); out += ' '; nm(out, nt.y); out += " l "; }
+      nm(out, b2.x); out += ' '; nm(out, b2.y); out += " l f\nQ\n";
+      bb(tip.x, tip.y, 0); bb(b1.x, b1.y, 0); bb(b2.x, b2.y, 0);
+      return;
+    }
     Pt b1{tip.x - L * d.x + hw * n.x, tip.y - L * d.y + hw * n.y};
     Pt nt{tip.x - 0.72 * L * d.x, tip.y - 0.72 * L * d.y};
     Pt b2{tip.x - L * d.x - hw * n.x, tip.y - L * d.y - hw * n.y};
@@ -2366,7 +2646,8 @@ class Engine {
     if (ns < 2 || P.t.back() == 3 || P.t[0] != 0) return;
     double lwbp = st.lw * 0.99626;
     double L = st.tip > 0 ? st.tip * 0.99626 : std::max(4.0, 3.0 + 2.5 * lwbp);
-    double cut = 0.65 * L;
+    static const double cutK[7] = {0.65, 0.95, 0.5, 0.0, 0.5, 0.34, 0.0};
+    double cut = cutK[st.headKind < 0 || st.headKind > 6 ? 0 : st.headKind] * L;
     if ((st.arrows & 2) && P.t[ns - 2] != 3) {
       uint8_t lt = P.t.back();
       size_t xs = P.x.size(), lo = xs - (lt == 2 ? 6 : 2);
@@ -2661,13 +2942,14 @@ class Engine {
   static bool analysisSkippable(int k) {
     switch (k) {
       case SK_LINE: case SK_POLY: case SK_SPLINE: case SK_ARC: case SK_BEZIER: case SK_PLOT: case SK_PARAM: case SK_GRID:
-      case SK_AXES: case SK_TEXT: case SK_IMAGE: case SK_SURFACE: case SK_SOLID: case SK_PARAM3: case SK_AXES3: return true;
+      case SK_AXES: case SK_TEXT: case SK_PICTURE: case SK_ALT: case SK_IMAGE: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3: return true;
       default: return false;
     }
   }
   void exec(const Stmt& s) {
     tickWork(1);
     curLine_ = s.line;
+    if (!scene_.empty() && !is3dKind(s.k) && s.k != SK_CAMERA && s.k != SK_LIGHT) flushScene();  // 3D faces keep their place among 2D statements
     if (analysis_ && !usesRand_ && analysisSkippable(s.k)) return;
     switch (s.k) {
       case SK_NOP: break;
@@ -2703,11 +2985,12 @@ class Engine {
       }
       case SK_LETSTR: case SK_LETSTRARR: case SK_LETPT: case SK_PRINT: case SK_WHILE: case SK_BREAK: case SK_CONTINUE:
       case SK_BLOCK: case SK_SEED: execLang(s); break;
+      case SK_CALL: case SK_RETURN: case SK_SETELEM: case SK_PUSH: execLang2(s); break;
       case SK_NODE: execNode(s); break;
       case SK_CHART: execChart(s); break;
       case SK_SERIES: execSeries(s); break;
       case SK_IMAGE: execImage(s); break;
-      case SK_CAMERA: case SK_LIGHT: case SK_SURFACE: case SK_SOLID: case SK_PARAM3: case SK_AXES3: exec3d(s); break;
+      case SK_CAMERA: case SK_LIGHT: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3: exec3d(s); break;
       case SK_TEXT: {
         evalPts(s.pts, pts_);
         if (pts_.empty()) break;
@@ -2721,6 +3004,33 @@ class Engine {
         addLabel(tp(pts_[0]), evalTemplate(s.tmpl), st, lf ? 100 : (rt ? 0 : 50), up ? 0 : (dn ? 100 : 50),
                  (rt ? gap : 0) - (lf ? gap : 0), (up ? gap : 0) - (dn ? gap : 0), font, rot);
         if (exFlag(s.opt, X_WIDTH)) { double w = exNum(s.opt, X_WIDTH, 0) * S_; if (fin(w) && w > 0) labels_.back().width = w; }
+        break;
+      }
+      case SK_PICTURE: {
+        evalPts(s.pts, pts_);
+        if (pts_.empty()) break;
+        double w = eval(s.num[0]) * S_, h = s.num.size() > 1 ? eval(s.num[1]) * S_ : 0;
+        if (!(w > 0) || !fin(w) || w > 16000 || !fin(h) || h < 0 || h > 16000) rerr("picture: the width and height must be positive and below 16000bp");
+        std::string file = evalTemplate(s.tmpl), alt;
+        exStr(s.opt, X_ALT, alt);
+        for (char& c : alt) if (c == '|' || (unsigned char)c < 32) c = ' ';
+        for (char c : file) if ((unsigned char)c < 32) rerr("picture: bad file name");
+        bool up = exFlag(s.opt, X_ABOVE), dn = exFlag(s.opt, X_BELOW), lf = exFlag(s.opt, X_LEFT), rt = exFlag(s.opt, X_RIGHT);
+        double gap = exNum(s.opt, X_DIST, 0);
+        double rot = exNum(s.opt, X_ROT, 0) + std::atan2(M_.b, M_.a) * 180 / M_PI;
+        char head[96];
+        snprintf(head, sizeof head, "\x01P%.4f|%.4f|", w, h);
+        addLabel(tp(pts_[0]), std::string(head) + alt + "|" + file, cur_, lf ? 100 : (rt ? 0 : 50), up ? 0 : (dn ? 100 : 50),
+                 (rt ? gap : 0) - (lf ? gap : 0), (up ? gap : 0) - (dn ? gap : 0), "", rot);
+        labels_.back().color.clear();
+        bb(tp(pts_[0]).x - w / 2, tp(pts_[0]).y - (h > 0 ? h : w) / 2, 0);
+        bb(tp(pts_[0]).x + w / 2, tp(pts_[0]).y + (h > 0 ? h : w) / 2, 0);
+        break;
+      }
+      case SK_ALT: {
+        Label L;
+        L.text = std::string("\x01") + "A" + evalTemplate(s.tmpl);
+        labels_.push_back(std::move(L));
         break;
       }
       case SK_GRID: {
@@ -2788,6 +3098,7 @@ class Engine {
         tmp.arity = arrs_[(size_t)s.arr].arity;
         buildArr(*s.spec, tmp);
         arrs_[(size_t)s.arr].d = std::move(tmp.d);
+        arrs_[(size_t)s.arr].cols = tmp.cols;
         break;
       }
       case SK_SET: applyOpts(cur_, s.opt); break;
@@ -2828,6 +3139,7 @@ class Engine {
         for (long k = 0; k < n; k++) {
           vars_[(size_t)s.slot] = a + (double)k * st;
           execBody(s.body);
+          if (ctl_ == 3) break;
           if (ctl_ == 1) { ctl_ = 0; break; }
           if (ctl_ == 2) ctl_ = 0;
         }
@@ -2847,6 +3159,7 @@ class Engine {
             for (size_t q = 0; q < ar && q < 3; q++) al.d[q] = v3[q];
           }
           execBody(s.body);
+          if (ctl_ == 3) break;
           if (ctl_ == 1) { ctl_ = 0; break; }
           if (ctl_ == 2) ctl_ = 0;
         }
@@ -2908,11 +3221,17 @@ class Engine {
   }
 
 #include "lang.inc"
+#include "lang2.inc"
+#include "batch.inc"
 #include "nodes.inc"
 #include "forms.inc"
 #include "charts.inc"
 #include "raster.inc"
+#include "plots2.inc"
+#include "stdlib.inc"
+#include "graph.inc"
 #include "solid3d.inc"
+#include "scene3.inc"
 
   Result finish() {
     flushBatch();
@@ -2948,7 +3267,49 @@ class Engine {
   }
 };
 
+// The engine runs on a thread with a large stack: LuaTeX gives libraries a small one, and recursive
+// procedures need room. If the thread cannot be created the work runs in place with the small budget.
+struct BigStackJob { std::function<void()> fn; };
+#ifdef _WIN32
+static DWORD WINAPI bigStackMain(LPVOID q) { static_cast<BigStackJob*>(q)->fn(); return 0; }
+static bool runOnBigStack(const std::function<void()>& fn) {
+  BigStackJob job{fn};
+  HANDLE h = CreateThread(nullptr, (SIZE_T)256 << 20, bigStackMain, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (!h) return false;
+  WaitForSingleObject(h, INFINITE);
+  CloseHandle(h);
+  return true;
+}
+#else
+static void* bigStackMain(void* q) { static_cast<BigStackJob*>(q)->fn(); return nullptr; }
+static bool runOnBigStack(const std::function<void()>& fn) {
+  BigStackJob job{fn};
+  pthread_attr_t at;
+  if (pthread_attr_init(&at) != 0) return false;
+  bool ok = false;
+  pthread_t th;
+  if (pthread_attr_setstacksize(&at, (size_t)256 << 20) == 0 && pthread_create(&th, &at, bigStackMain, &job) == 0) {
+    pthread_join(th, nullptr);
+    ok = true;
+  }
+  pthread_attr_destroy(&at);
+  return ok;
+}
+#endif
+
+static bool renderImpl(const Request& rq, Result& out, Error& err);
 bool render(const Request& rq, Result& out, Error& err) {
+  bool ok = false, ran = false;
+  size_t saved = g_stackBudget;
+  ran = runOnBigStack([&]() {
+    g_stackBudget = (size_t)200 << 20;
+    ok = renderImpl(rq, out, err);
+  });
+  g_stackBudget = saved;
+  if (!ran) ok = renderImpl(rq, out, err);
+  return ok;
+}
+static bool renderImpl(const Request& rq, Result& out, Error& err) {
   std::unique_ptr<Engine> eng;
   try {
     eng.reset(new Engine(rq));
