@@ -4,6 +4,49 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [Sem
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-01
+
+The 3D scene was rebuilt around shaded corners, a shadow map and a depth buffer. Every item below has a test in `tests/t_v041.py` (98 checks); the 225 checks of 0.4.0 still pass
+(one of them, which measured the size of an ops string, now measures ops plus mesh data). A fuzz run of 1200 random programs under the address and undefined-behaviour sanitizers found nothing.
+
+### 3D
+
+- **Smooth shading.** Lighting is computed per corner (ambient, diffuse, specular, rim, fog) and drawn as PDF Gouraud meshes (free-form triangle shading, 16-bit coordinates, 8-bit colour). Faces are split
+  adaptively where the colour is not linear, so highlights are round and shadow edges soft without a heavy mesh elsewhere. Vertex normals are welded across faces, with a crease angle (`crease=`, default
+  75 for surfaces, 40 for meshes) so a cube stays sharp and a sphere does not. `flat` brings back faceted shading.
+- **Lights.** Up to 8: `light (x,y,z) color= intensity= point add`. A point light has a position. `ambient`, `fog near far color=`, `shadows soft= res= strength= off`.
+  Materials: `spec=`, `shine=`, `rim=`, `ambient=`, `opacity=`, `unlit`.
+- **Shadows on objects.** A shadow map from the first light: objects with `shadow` cast onto the ground, onto other objects and onto themselves. `nocast`, `noreceive`, `nofloor`.
+  The old flat floor shadow stays for a lone caster and is dropped when a real ground is in the scene.
+- **Lines, dots and text in the scene.** `param3`, `axes3`, and `line`, `spline`, `poly`, `dot`, `text` with (x,y,z) points are tested against a depth buffer of the surfaces: a curve behind a surface
+  is cut where it disappears, in the right place, in perspective too. `ghost` draws the hidden part faint and dashed. Arrowheads and dashes keep working. Near-plane clipping for perspective.
+- **`axes3 ... box grid ticks=n`** draws the bounding box, grids on the three back walls, tick marks and numbers on the front edges, and axis names (`xlabel= ylabel= zlabel=`).
+- **Parametric surfaces** `surface (X(u,v), Y(u,v), Z(u,v)) u=a..b v=c..d`, colour by `by=z|x|y|u|v`, automatic detection of closed and convex surfaces (drops back faces, needs no sorting).
+- **Draping.** `surface ... name=hill` then `drape hill { 2D statements }`: fills, lines, arrows, dashes and text laid exactly on the surface (on parametric surfaces and on named solids too),
+  lit like the surface, hidden where it is.
+- **Outlines.** `edges` strokes silhouettes, creases and open borders (also hides the jagged edge some viewers give a shading mesh). Triangulation diagonals are never outlined in `wire` and `hidden` mode.
+- **Speed.** Height fields are ordered by their grid instead of a BSP tree; closed convex objects need no order at all; the BSP picks splitters from solids first and has a work budget.
+  A 300 x 300 surface with highlights and shadows takes about 0.4 s and a 300 x 300 parametric sphere with shadows about 0.4 s (0.4.0: the same sphere ran into the 20 s limit).
+- Output: labels can carry a 2x2 matrix (draped text), and `tikzpp_core` writes mesh shading objects (`m` resources).
+
+### Charts
+
+- **Colour bar for scatter series** coloured by a third list (a third list without `cmap=` now uses viridis). Chart option `clabel="..."` titles the bar.
+- **Stand-alone `colorbar (x,y) lo hi len= width= cmap= clabel=`** for 3D surfaces and images.
+- **Twin y axes:** `series xs ps y2`, chart options `y2label= y2lim=a..b y2log`.
+- **Subplot grids:** `layout rows cols (x,y) W H gapx= gapy=` and `chart cell r c { ... }`.
+
+### Fixes
+
+- A surface with a hole (NaN) keeps every triangle that does not touch it (0.4.0 dropped the whole cell).
+- Two unused variables removed; the code builds without warnings (`-Wall -Wextra`).
+- Identifiers that clash with Windows header macros (`near`, `far`) were renamed, so the mingw build works.
+
+### Still not done
+
+Polar charts with their own axes (use `polargrid` and `param`), text-string functions for L-systems, graph routing around node groups, `tikz-cd` style diagrams. Nodes, images and heat maps inside a `drape` block are not draped.
+The Windows files were cross-compiled but never run.
+
 ## [0.4.0] - 2026-12-29
 
 A large release: a real procedure call stack, matrices, many more plot types, graph layout, pictures, Beamer overlays, a rebuilt 3D pipeline,

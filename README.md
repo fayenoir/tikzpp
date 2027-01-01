@@ -1,9 +1,9 @@
-# TikZ++ 0.4.0
+# TikZ++ 0.4.1
 
-See `CHANGELOG.md` for what is new, `examples/demo04.tex` for a tour of the 0.4 features.
+See `CHANGELOG.md` for what is new, `examples/demo04.tex` for a tour of the 0.4 features and `examples/demo041.tex` for the 0.4.1 3D scene.
 
-Fast vector graphics for LuaLaTeX. A C++ engine does the work; LuaTeX only places the result.
-Package file: `tikzpp.sty`.
+Fast vector graphics for LuaLaTeX. A small C++ engine does the work; LuaTeX only places the result.
+Package file: `tikzpp.sty` (the `+` is not allowed in file names).
 
 ## Install
 
@@ -115,6 +115,13 @@ chart (0,0) 8 5 xlabel="t" ylabel="v" title="T" grid xlog ylog xlim=0..10 ylim=0
   hline 0   vline 3   note (2,1) "peak" above
 }
 ```
+Twin axes, subplot grids and colour bars (0.4.1):
+```
+chart (0,0) 8 5 ylabel="T" y2label="p" y2lim=900..1100 y2log {  series xs t   series xs p y2 dashed  }     a series with y2 uses the right-hand axis
+layout 2 3 (1,1) 16 8 gapx=2.4 gapy=1.6        a grid of cells (row 1 is the top row) ...
+chart cell 1 2 title="b" { ... }                ... and a chart in cell row 1, column 2
+colorbar (8,1) 0 1 len=4 width=0.35 cmap=viridis clabel="z"        a stand-alone colour bar at (x,y) for 3D surfaces and images
+```
 More plot types (0.4):
 ```
 implicit x^2 + y^2 = 1 xlim=-2..2 ylim=-2..2        zero set of f(x,y) (marching squares; the chart's xlim/ylim are used if omitted)
@@ -171,36 +178,41 @@ Arrowheads: `-> latex`, `stealth`, `openhead`, `diamondhead`, `dothead`, `barhea
 **3D**
 ```
 camera az=35 el=25 persp=12 scale=1 at=(3,2)      persp omitted = orthographic; at = where the origin lands
-line (0,0,0) (1,2,3)   dot (x,y,z)   text (0,0,1) "z"      3D points work anywhere a point does
-surface sin(x)*cos(y) x=-3..3 y=-3..3 n=36 cmap=viridis [wire]      surface M [x=a..b y=c..d]  (M a matrix of heights; row = y)
-solid sphere|cube (0,0,0) r   solid cylinder|cone (0,0,0) r h   solid torus (0,0,0) R tube      param3 (cos(t),sin(t),t/4) t=0..12
+surface sin(x)*cos(y) x=-3..3 y=-3..3 n=40 cmap=viridis      surface M [x=a..b y=c..d]  (M a matrix of heights; row = y)
+surface (cos(u)*cos(v), sin(u)*cos(v), sin(v)) u=0..6.2832 v=-1.5708..1.5708 n=48        a parametric surface: any two variables
+solid sphere|cube (0,0,0) r   solid cylinder|cone (0,0,0) r h   solid torus (0,0,0) R tube
 mesh V F      V = list of 3D points, F = matrix of faces (3 or 4 vertex numbers per row, counter-clockwise from outside)
-axes3 -2 2 -2 2 -2 2   light (1,-1,2)
-options: wire (outlines)  hidden (white faces + outlines: hidden-line drawing)  shadow ground=z0  spec=0.5 (highlight)  amb=0.4  exact
+param3 (cos(t),sin(t),t/4) t=0..12 [n=200] [ghost]       axes3 -2 2 -2 2 -2 2 [box] [grid] [ticks=5] [xlabel="x" ylabel= zlabel=] [nolabels]
+line (0,0,0) (1,2,3)  spline ...  poly (0,0,0) (1,0,0) (1,1,1) fill=red!40  dot (x,y,z)  text (0,0,1) "z" above       3D points work in every one of them
 ```
-All 3D objects between two 2D statements (or camera / light changes) form one scene. With two or more objects the scene is ordered with a BSP tree
-that splits faces where objects cut through each other; one object is depth-sorted. Surfaces and meshes are two-sided; closed solids drop back faces.
-Shading is flat per face; shadows fall on the plane `ground` along the light direction.
+**Light and material**
+```
+light (1,-1,2) [color=orange] [intensity=1] [point] [add]      a direction (towards the light) or, with point, a position. Without add it replaces
+                                                              the lights; with add it joins them (up to 8). The first light also casts the shadows.
+ambient 0.35          fog 6 16 [color=white]   (distances behind the origin along the view)   fog off
+shadows [soft=1.5] [res=2048] [strength=0.6] [off]       shadow map settings (soft: blur in map texels)
+object options: spec=0.5 (highlight strength)  shine=40 (highlight tightness)  rim=0.3 (edge glow)  ambient=0.4  opacity=0.6  flat (faceted)  crease=40 (angle kept sharp)
+                shadow (casts)  nocast  noreceive  nofloor  ground=z0   wire  hidden  unlit  edges (silhouette, crease and border lines)   exact   name=hill
+                by=z|x|y|u|v (what the colour map follows)   cmap=viridis zlo= zhi=
+```
+* **Shading is smooth.** Every corner has a normal; lighting is computed per corner (ambient, diffuse, specular, rim, fog from all lights) and the faces are
+  drawn as PDF Gouraud meshes. Faces are split where the colour is not linear (a highlight, a shadow edge), so highlights stay round and shadows stay soft.
+  Curved solids and surfaces are smooth by default, a cube stays flat, `flat` turns smoothing off, `crease=` keeps edges sharp on meshes.
+* **Shadows fall on everything.** An object with `shadow` casts onto the ground, onto other objects and onto itself (a hill shades its valley). The map is rendered from the
+  first light; a lone caster with nothing below it still gets the old flat floor shadow at `ground`. `nocast`, `noreceive` and `nofloor` switch parts off.
+* **Lines, dots and text live in the scene.** `param3`, `axes3`, `line`, `spline`, `poly`, `dot` and `text` with (x,y,z) points are tested against a depth buffer of the surfaces,
+  so a curve that passes behind a surface is cut where it disappears (`ghost` draws the hidden part faint and dashed). Arrows and dashes work as in 2D.
+* **Order.** Height fields are ordered by their grid, closed convex solids by dropping back faces, everything else by a BSP tree that splits faces where objects cut each other.
 
-## Why files are small and fast
-
-* **Forms.** Shapes that look the same (circles, dots, rectangles, polygons, stars, node boxes, chart markers) become one PDF form; each copy is `dx dy cm /F1 Do` (about 25 bytes). Colour and line settings stay outside, so different colours share the form.
-  50 000 scatter markers: 8.9 MB of stream becomes 1.5 MB.
-* Colour, width, cap, join and dash operators are written only when they change.
-* Points closer than 0.05 bp on a curve are dropped.
-* Answers are cached in memory and in `tikzpp-cache/` (keyed by source, values and sizes; include/csv files are checked by content).
-* Measured on 90 drawings (60 charts + 30 flowcharts): 0.89 s cold, 0.37 s cached, an empty document takes 0.25 s (the figures of the author's machine).
-* **Label boxes are cached for the whole document**, keyed by font and text: a tick label such as `$0.5$` is typeset once and shared by every drawing.
-  In a 90-drawing test, typesetting went from 18 ms to 5 ms (105 labels typeset, 1635 reused). `stats` prints the counts.
-* **Batch evaluation.** `[f(x) for x in a..b]`, image rows, heat maps, surface grids and implicit curves evaluate a whole block of values per pass over the formula:
-  1.6x (trig-heavy) to 3.8x (arithmetic) faster than 0.3.0 on 1 million values; 800x600 heat maps 2x to 3x. Formulas with `rand()`, user `def` functions or `? :` use the scalar path.
-* The shape-analysis pass (needed for forms) is skipped when the program cannot repeat a shape (fewer than three shape statements and no loop, recursion or chart).
-  It costs 10 to 25 percent on shape-heavy drawings and nothing measurable on small ones.
-
-## TeXstudio
-
-`editors/texstudio/tikzpp.cwl` gives completion for the commands and package options (copy to TeXstudio's `completion/user` folder).
-`editors/texstudio/tikzpp.txsMacro` has snippets for the environment and every statement (Macros > Edit Macros > Import); type the short name such as `tpp`, `chart`, `node`, then complete.
+**Draping: 2D on 3D**
+```
+surface sin(x)*cos(y) x=-3..3 y=-3..3 name=hill
+drape hill [unlit] { circle (0,0) 1 fill=red!50    line (-3,-3) (3,3) lw=1.4 dashed ->    text (1,1) "$f$" ... }
+```
+The block is ordinary 2D drawing in the surface's own coordinates: x and y of `z=f(x,y)` and matrices, u and v of a parametric surface, longitude 0..360 and latitude -90..90 (degrees) on
+`solid sphere ... name=g`, angle (degrees) and height on a cylinder, both angles on a torus. Filled shapes are cut along the triangles of the surface and lie exactly on it, so they follow every bend,
+are lit like the surface (shadows and highlights included) and are hidden where the surface is; lines stay one line (dashes and arrowheads run along the surface) and are hidden
+only where something is in front; text is laid on the surface with the local stretch and tilt. `unlit` keeps the colours exactly as written. Drape right after the surface, before a 2D statement or a camera/light change.
 
 ## Limits
 
@@ -210,17 +222,17 @@ Shading is flat per face; shadows fall on the plane `ground` along the light dir
 * A rotated chart keeps axis labels unrotated (offsets are in page space).
 * If the in-process library cannot be loaded, TikZ++ warns once and starts its program for every drawing, which is several times slower. `\tikzppinfo` shows the reason.
 * The engine runs on its own thread with a large stack, so recursion can go 20000 calls deep even inside LuaTeX; a deeper one stops with an error.
-* Not done yet: twin y axes, sub-plot grids / group plots, polar *charts with axes* (use `polargrid` and `param`), shadows on surfaces other than the ground plane,
-  smooth (Gouraud) shading, text-string functions for L-systems (use recursive procs), graph routing around node groups, `tikz-cd` style commutative diagrams.
+* Not done yet: polar *charts with axes* (use `polargrid` and `param`), text-string functions for L-systems (use recursive procs), graph routing around node groups,
+  `tikz-cd` style commutative diagrams. Draped drawings take fills, lines, circles and text; nodes, images and heat maps inside a `drape` block are not draped.
 * Not tested here: the Windows files were cross-compiled but never run (no Windows or working Wine available), the `exe` fallback was only tested through its command-line protocol,
   the Beamer overlay example was tested on one frame, and the TeXstudio files were not loaded into TeXstudio.
 
 ## Tests
 
-`tests/` : `t_lang.py`, `t_err.py`, `t_new.py` (150 checks), `t_v04.py` (73 checks for 0.4), `fuzz.py` (needs `./build.sh --asan`). Run `./build.sh`, then `python3 tests/t_v04.py` (same for the others); `TPBIN` overrides the engine path.
+`tests/` : `t_lang.py`, `t_err.py`, `t_new.py` (150 checks), `t_v04.py` (73 checks for 0.4), `fuzz.py` (needs `./build.sh --asan`). Run `./build.sh`, then `python3 tests/t_v041.py` (same for the others); `TPBIN` overrides the engine path.
 
 ## Repository
 
 * `src/` engine, `tex/` the files LaTeX loads (`tikzpp.sty`, `tikzpp.lua`; the build puts the engine here), `tests/`, `examples/`, `editors/texstudio/`.
-* Demos: from `examples/`, `TEXINPUTS=../tex//: lualatex --shell-escape demo04.tex` (also `demo.tex`).
+* Demos: from `examples/`, `TEXINPUTS=../tex//: lualatex --shell-escape demo041.tex` (also `demo04.tex`, `demo.tex`).
 * Release: update `VERSION`, `tex/tikzpp.sty`, the README title and `CHANGELOG.md`, then tag `vX.Y.Z` and push the tag. CI builds Linux, macOS and Windows zips and attaches them with the demo PDFs.

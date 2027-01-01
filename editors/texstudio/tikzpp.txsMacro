@@ -757,5 +757,159 @@
     "type": "Snippet",
     "description": "",
     "tag": "solid cube (0,0,0) %<1%> hidden"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: light (add another)",
+    "abbrev": "lightadd",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "a second light",
+    "tag": "light (%<-1%>,%<1%>,%<0.5%>) add color=%<orange%> intensity=%<0.5%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: point light",
+    "abbrev": "lightpoint",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "light (%<3%>,%<-3%>,%<4%>) point intensity=%<1%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: ambient light",
+    "abbrev": "ambient",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "ambient %<0.35%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: fog",
+    "abbrev": "fog",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "fog %<6%> %<16%> color=%<white%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: shadows",
+    "abbrev": "shadows",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "shadows soft=%<1.5%> res=%<2048%> strength=%<0.6%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: parametric surface",
+    "abbrev": "psurface",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "surface (%<cos(u)*cos(v)%>, %<sin(u)*cos(v)%>, %<sin(v)%>) u=%<0%>..%<6.2832%> v=%<-1.5708%>..%<1.5708%> n=%<48%> spec=%<0.5%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: named surface with a drape",
+    "abbrev": "drape",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "2D drawing laid over a 3D surface",
+    "tag": "surface %<sin(x)*cos(y)%> x=%<-3%>..%<3%> y=%<-3%>..%<3%> n=%<40%> name=%<hill%>\ndrape %<hill%> {\n  circle (%<0%>,%<0%>) %<1%> fill=%<red!50%>\n  line (%<-3%>,%<-3%>) (%<3%>,%<3%>) lw=%<1.2%>\n}"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: shadow-casting solid on a ground",
+    "abbrev": "shadowsolid",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "surface 0 x=%<-4%>..%<4%> y=%<-4%>..%<4%> n=2 fill=%<gray!30%>\nsolid sphere (0,0,%<1%>) %<1%> shadow spec=%<0.8%> shine=%<60%> edges"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: axes3 with box and grid",
+    "abbrev": "axes3box",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "axes3 %<-3%> %<3%> %<-3%> %<3%> %<-1%> %<2%> box grid ticks=%<4%>"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: 3D curve with hidden part dashed",
+    "abbrev": "param3ghost",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "param3 (%<cos(t)%>, %<sin(t)%>, %<t/6%>) t=%<0%>..%<12%> lw=%<1.2%> ghost"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: stand-alone colour bar",
+    "abbrev": "colorbar",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "colorbar (%<8%>,%<1%>) %<0%> %<1%> len=%<3%> cmap=%<viridis%> clabel=\"%<value%>\""
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: layout of charts",
+    "abbrev": "layout",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "layout %<2%> %<2%> (%<1.4%>,%<1%>) %<12%> %<7%> gapx=%<1.8%> gapy=%<1.5%>\nchart cell %<1%> %<1%> title=\"%<a%>\" {\n  series %<xs%> %<ys%>\n}"
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: series on a second y axis",
+    "abbrev": "y2",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "chart option: y2label=\"...\" y2lim=a..b y2log",
+    "tag": "series %<xs%> %<ps%> y2 label=\"%<p%>\""
+  },
+  {
+    "formatVersion": 1,
+    "name": "tikzpp: scatter coloured by a third list with colour bar",
+    "abbrev": "scattercb",
+    "trigger": "",
+    "menu": "",
+    "shortcut": "",
+    "type": "Snippet",
+    "description": "",
+    "tag": "chart (0,0) %<6%> %<4%> colorbar clabel=\"%<value%>\" {\n  scatter %<xs%> %<ys%> %<zs%> cmap=%<plasma%>\n}"
   }
 ]

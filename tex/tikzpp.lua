@@ -11,7 +11,7 @@
 
 local tp = {}
 tikzpp = tp
-tp.version = "0.4.0"
+tp.version = "0.4.1"
 tp.opt = { cache = true, engine = "auto", forms = true, cachedir = "tikzpp-cache" }
 tp.boxnum = tikzpp_boxnum or 0
 tp.fboxnum = tikzpp_fboxnum or 0
@@ -356,13 +356,14 @@ local function parse(data)
   res.print = data:sub(pos, pos + pl - 1); pos = pos + pl + 1
   for i = 1, nlab do
     local e = data:find("\n", pos, true)
-    local x, y, fx, fy, rot, width, meas, lc, lf, lt =
-      data:sub(pos, e - 1):match("^(%S+) (%S+) (%-?%d+) (%-?%d+) (%S+) (%S+) (%-?%d+) (%d+) (%d+) (%d+)$")
+    local x, y, fx, fy, rot, width, meas, lc, lf, lt, hm, m1, m2, m3, m4 =
+      data:sub(pos, e - 1):match("^(%S+) (%S+) (%-?%d+) (%-?%d+) (%S+) (%S+) (%-?%d+) (%d+) (%d+) (%d+) (%d) (%S+) (%S+) (%S+) (%S+)$")
     if not x then return nil, "unreadable label data" end
     pos = e + 1
     lc, lf, lt = tonumber(lc), tonumber(lf), tonumber(lt)
     local L = { x = tonumber(x), y = tonumber(y), fx = tonumber(fx), fy = tonumber(fy), rot = tonumber(rot),
                 width = tonumber(width), meas = tonumber(meas) }
+    if hm == "1" then L.m = { tonumber(m1), tonumber(m2), tonumber(m3), tonumber(m4) } end
     L.color = data:sub(pos, pos + lc - 1); pos = pos + lc
     L.font = data:sub(pos, pos + lf - 1); pos = pos + lf
     L.text = data:sub(pos, pos + lt - 1); pos = pos + lt + 1
@@ -522,7 +523,7 @@ local function resource_string(list)
   for _, r in ipairs(list) do
     local n = registered[r.gid]
     if not n then
-      if r.kind == "f" or r.kind == "i" then
+      if r.kind == "f" or r.kind == "i" or r.kind == "m" then
         local attr, data = r.body:match("^([^\n]*)\n(.*)$")
         n = pdf.immediateobj("stream", data, attr)
       else
@@ -532,7 +533,7 @@ local function resource_string(list)
     end
     local entry = "/" .. r.name .. " " .. n .. " 0 R"
     if r.kind == "g" then ext[#ext + 1] = entry
-    elseif r.kind == "s" then shd[#shd + 1] = entry
+    elseif r.kind == "s" or r.kind == "m" then shd[#shd + 1] = entry
     else xo[#xo + 1] = entry end
   end
   local s = ""
@@ -591,10 +592,12 @@ local function label_extent(L, w, h, d)
     local a = math.rad(L.rot)
     c, s = math.cos(a), math.sin(a)
   end
+  local ma, mb, mc, md = c, s, -s, c
+  if L.m then ma, mb, mc, md = L.m[1], L.m[2], L.m[3], L.m[4] end
   local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
   for _, p in ipairs({ { lft, bot }, { rgt, bot }, { rgt, top }, { lft, top } }) do
-    local x = L.x + p[1] * c - p[2] * s
-    local y = L.y + p[1] * s + p[2] * c
+    local x = L.x + p[1] * ma + p[2] * mc
+    local y = L.y + p[1] * mb + p[2] * md
     if x < x0 then x0 = x end
     if x > x1 then x1 = x end
     if y < y0 then y0 = y end
@@ -663,7 +666,7 @@ local function build(res, memo, popts)
     local wrap = node.new("hlist")
     wrap.dir = "TLT"
     wrap.width, wrap.height, wrap.depth = 0, 0, 0
-    if L.rot == 0 then
+    if L.rot == 0 and not L.m then
       local k = node.new("kern")
       k.kern = round(xsp - wsp * L.fx / 100)
       b.shift = -round(ysp + dsp - (hsp + dsp) * L.fy / 100)
@@ -671,6 +674,8 @@ local function build(res, memo, popts)
     else
       local a = math.rad(L.rot)
       local c, s = math.cos(a), math.sin(a)
+      local mdata = string.format("%.5f %.5f %.5f %.5f", c, s, -s, c)
+      if L.m then mdata = string.format("%.5f %.5f %.5f %.5f", L.m[1], L.m[2], L.m[3], L.m[4]) end
       local k0 = node.new("kern")
       k0.kern = round(xsp)
       local k = node.new("kern")
@@ -681,7 +686,7 @@ local function build(res, memo, popts)
       -- (paired origin-mode literals leave a stray translation behind)
       local sv = node.new("whatsit", "pdf_save")
       local sm = node.new("whatsit", "pdf_setmatrix")
-      sm.data = string.format("%.5f %.5f %.5f %.5f", c, s, -s, c)
+      sm.data = mdata
       local rs = node.new("whatsit", "pdf_restore")
       -- the kern and box sit in a zero-width box so the position at "restore" equals the one at "save"
       local inner = node.new("hlist")

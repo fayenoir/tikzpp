@@ -172,7 +172,7 @@
       for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
         double ex = X[i] - X[j], ey = Y[i] - Y[j], d2 = ex * ex + ey * ey;
         if (d2 < 1e-6) { ex = 1e-3 * (i + 1); ey = 1e-3 * (j + 1); d2 = ex * ex + ey * ey; }
-        double d = std::sqrt(d2), f = k * k / d2;
+        double f = k * k / d2;
         dx[i] += ex * f; dy[i] += ey * f; dx[j] -= ex * f; dy[j] -= ey * f;
       }
       for (const GEdge& e : E) {

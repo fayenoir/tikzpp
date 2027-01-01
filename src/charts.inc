@@ -19,7 +19,7 @@
     double msize = 2.2, val = 0, nx = 0, ny = 0, barw = 0.8;
     int cmap = -1;
     bool smooth = false, colorSet = false, hasZ = false, above = false, below = false, left = false, right = false;
-    bool cmapRev = false;
+    bool cmapRev = false, y2 = false;  // y2: plotted against the right-hand axis
     double vmin = NAN, vmax = NAN;
     int group = 0;              // bar group
     int cidx = 0;               // index into the colour palette
@@ -50,7 +50,20 @@
   ChartCtx* chartCur_ = nullptr;
   int chartDepth_ = 0;
 
-  void resetCharts() { chartCur_ = nullptr; }
+  struct LayoutSt { bool set = false; int rows = 1, cols = 1; Pt o{0, 0}; double W = 1, H = 1, gx = 1.6, gy = 1.4; } layout_;
+  void resetCharts() { chartCur_ = nullptr; layout_ = LayoutSt(); }
+  void execLayout(const Stmt& s) {
+    double r = eval(s.num[0]), c = eval(s.num[1]), W = eval(s.num[2]), H = eval(s.num[3]);
+    if (!fin(r) || !fin(c) || r < 1 || c < 1 || r > 50 || c > 50 || r != std::floor(r) || c != std::floor(c)) rerr("layout needs whole numbers of rows and columns (1 to 50): layout 2 3 (0,0) 14 8");
+    if (!fin(W) || !fin(H) || W <= 0 || H <= 0) rerr("layout needs a positive width and height");
+    evalPts(s.pts, pts_);
+    if (pts_.empty()) return;
+    LayoutSt L;
+    L.set = true; L.rows = (int)r; L.cols = (int)c; L.o = pts_[0]; L.W = W; L.H = H;
+    L.gx = exNum(s.opt, X_GAPX, 1.6); L.gy = exNum(s.opt, X_GAPY, 1.4);
+    if (!(L.gx >= 0 && L.gy >= 0) || L.gx * (L.cols - 1) >= W || L.gy * (L.rows - 1) >= H) rerr("layout: the gaps leave no room for the cells");
+    layout_ = L;
+  }
   static bool isSeriesCmd(const std::string& c) {
     return c == "series" || c == "scatter" || c == "bars" || c == "hist" || c == "area" || c == "fn" || c == "errbars" ||
            c == "hline" || c == "vline" || c == "note" || isExtSeries(c);
@@ -87,12 +100,19 @@
     s.k = SK_CHART;
     markEligible();
     hasLoops_ = true;
-    s.pts.push_back(parsePt());
-    s.num.push_back(expr());
-    s.num.push_back(expr());
+    if (pk().t == T_ID && pk().s == "cell") {  // chart cell 2 3 {...}: row 2, column 3 of the current layout
+      p++;
+      s.name = "cell";
+      s.num.push_back(expr());
+      s.num.push_back(expr());
+    } else {
+      s.pts.push_back(parsePt());
+      s.num.push_back(expr());
+      s.num.push_back(expr());
+    }
     Mask allow = bit(X_XLABEL) | bit(X_YLABEL) | bit(X_TITLE) | bit(X_XLOG) | bit(X_YLOG) | bit(X_GRIDLINES) | bit(X_LEGENDPOS) |
                  bit(X_NOLEGEND) | bit(X_XLIM) | bit(X_YLIM) | bit(X_XTICKS) | bit(X_YTICKS) | bit(X_STACK) | bit(X_CATS) |
-                 bit(X_NOAXES) | bit(X_FONTSIZE) | bit(X_XFMT) | bit(X_YFMT) | bit(X_MINORTICKS) | bit(X_BARW) | bit(X_BOX) | bit(X_COLORBAR);
+                 bit(X_NOAXES) | bit(X_FONTSIZE) | bit(X_XFMT) | bit(X_YFMT) | bit(X_MINORTICKS) | bit(X_BARW) | bit(X_BOX) | bit(X_COLORBAR) | bit(X_CLABEL) | bit(X_Y2LABEL) | bit(X_Y2LIM) | bit(X_Y2LOG);
     parseOpts(s.opt, allow);
     chartDepth_++;
     try { parseBody(s.body); } catch (...) { chartDepth_--; throw; }
@@ -103,7 +123,7 @@
     s.k = SK_SERIES;
     s.name = cmd;
     auto d = std::make_shared<SerData>();
-    Mask allow = bit(X_LABEL) | bit(X_FONT);
+    Mask allow = bit(X_LABEL) | bit(X_FONT) | bit(X_Y2);
     if (cmd == "series") allow |= bit(X_MARK) | bit(X_MARKSIZE) | bit(X_SMOOTH);
     else if (cmd == "scatter") allow |= bit(X_MARK) | bit(X_MARKSIZE) | bit(X_CMAP) | bit(X_VMIN) | bit(X_VMAX);
     else if (cmd == "bars") allow |= bit(X_BARW);
@@ -156,6 +176,7 @@
     S.st = cur_;
     applyOpts(S.st, s.opt);
     S.colorSet = S.st.colorSet;
+    S.y2 = exFlag(s.opt, X_Y2);
     exStr(s.opt, X_LABEL, S.label);
     exStr(s.opt, X_MARK, S.mark);
     exStr(s.opt, X_FONT, S.font);
@@ -204,6 +225,7 @@
       S.x.resize(n); S.y.resize(n);
       if (S.type == "errbars") S.e.resize(n, 0);
       if (S.hasZ) S.z.resize(n, 0);
+      if (S.hasZ && S.type == "scatter" && S.cmap < 0) { bool rv = false; S.cmap = cmapFind("viridis", rv); S.cmapRev = rv; }  // a third list colours the markers
       tickWork((long long)n);
     } else if (S.type == "bars") {
       std::vector<double> a0, a1;
@@ -434,10 +456,22 @@
     tickWork(1);
     Style cst = cur_;
     applyOpts(cst, s.opt);
-    evalPts(s.pts, pts_);
-    if (pts_.empty()) return;
-    Pt org = pts_[0];
-    double W = eval(s.num[0]), H = eval(s.num[1]);
+    Pt org{0, 0};
+    double W, H;
+    if (s.name == "cell") {
+      if (!layout_.set) rerr("chart cell needs a layout first, like: layout 2 2 (0,0) 14 9");
+      double rr = eval(s.num[0]), cc = eval(s.num[1]);
+      if (!fin(rr) || !fin(cc) || rr < 1 || cc < 1 || rr > layout_.rows || cc > layout_.cols || rr != std::floor(rr) || cc != std::floor(cc))
+        rerr("chart cell " + std::to_string((long)rr) + " " + std::to_string((long)cc) + " is outside the " + std::to_string(layout_.rows) + " x " + std::to_string(layout_.cols) + " layout");
+      double cw = (layout_.W - (layout_.cols - 1) * layout_.gx) / layout_.cols, ch = (layout_.H - (layout_.rows - 1) * layout_.gy) / layout_.rows;
+      W = cw; H = ch;
+      org = Pt{layout_.o.x + (cc - 1) * (cw + layout_.gx), layout_.o.y + layout_.H - rr * ch - (rr - 1) * layout_.gy};
+    } else {
+      evalPts(s.pts, pts_);
+      if (pts_.empty()) return;
+      org = pts_[0];
+      W = eval(s.num[0]); H = eval(s.num[1]);
+    }
     if (!fin(W) || !fin(H) || W <= 0 || H <= 0) rerr("a chart needs a positive width and height, like: chart (0,0) 8 5");
     ChartCtx C;
     if (const Extra* e = findEx(s.opt, X_XLIM)) { C.xlim0 = eval(e->c); C.xlim1 = eval(e->c2); C.hasXlim = fin(C.xlim0) && fin(C.xlim1) && C.xlim0 < C.xlim1; }
@@ -454,15 +488,19 @@
     bool xlog = exFlag(o, X_XLOG), ylog = exFlag(o, X_YLOG);
     bool stacked = exFlag(o, X_STACK);
     // ---- data ranges
-    double xlo = 1e300, xhi = -1e300, ylo = 1e300, yhi = -1e300;
+    double xlo = 1e300, xhi = -1e300, ylo = 1e300, yhi = -1e300, ylo2 = 1e300, yhi2 = -1e300;
+    bool y2log = exFlag(o, X_Y2LOG), hasY2 = false;
     size_t ncat = 0;
-    bool anyBars = false, catBars = false, valueBars = false;
+    bool catBars = false, valueBars = false;
     std::vector<double> stackTop;
     for (const Series& S : C.series) {
       auto addx = [&](double v) { if (fin(v) && (!xlog || v > 0)) { xlo = std::min(xlo, v); xhi = std::max(xhi, v); } };
-      auto addy = [&](double v) { if (fin(v) && (!ylog || v > 0)) { ylo = std::min(ylo, v); yhi = std::max(yhi, v); } };
+      if (S.y2) hasY2 = true;
+      auto addy = [&](double v) {
+        bool lg = S.y2 ? y2log : ylog;
+        if (fin(v) && (!lg || v > 0)) { double& lo = S.y2 ? ylo2 : ylo; double& hi = S.y2 ? yhi2 : yhi; lo = std::min(lo, v); hi = std::max(hi, v); }
+      };
       if (S.type == "bars") {
-        anyBars = true;
         if (!S.hasZ) {
           catBars = true;
           ncat = std::max(ncat, S.y.size());
@@ -483,7 +521,7 @@
       else if (S.type == "vline") addx(S.val);
       else if (S.type == "note") { addx(S.nx); addy(S.ny); }
       else if (S.type == "box") {
-        anyBars = true; catBars = true;
+        catBars = true;
         ncat = std::max(ncat, S.dx.size() / 5);
         for (size_t i = 0; i < S.dx.size() / 5; i++) { addy(S.dx[i * 5]); addy(S.dx[i * 5 + 4]); }
         for (size_t k = 0; k + 1 < S.dy.size(); k += 2) addy(S.dy[k + 1]);
@@ -533,12 +571,20 @@
       }
     }
     makeAxis(ay, ylog, yfix, ylo, yhi, std::max(2, yt));
+    Axis ay2;
+    if (hasY2) {
+      bool y2fix = false;
+      if (ylo2 > yhi2) { ylo2 = 0; yhi2 = 1; }
+      if (const Extra* e = findEx(o, X_Y2LIM)) { ylo2 = eval(e->c); yhi2 = eval(e->c2); y2fix = true; if (!(fin(ylo2) && fin(yhi2) && ylo2 < yhi2)) rerr("y2lim needs two finite numbers with the smaller first"); }
+      makeAxis(ay2, y2log, y2fix, ylo2, yhi2, std::max(2, yt));
+    }
     // ---- geometry (drawing units -> device)
     auto D = [&](double fx, double fy) { return tp(Pt{org.x + fx * W, org.y + fy * H}); };
     Pt c0 = D(0, 0), c1 = D(1, 1);
     double X0 = c0.x, Y0 = c0.y, X1 = c1.x, Y1 = c1.y;
     auto mapx = [&](double v) { return axisFrac(ax, v); };
     auto mapy = [&](double v) { return axisFrac(ay, v); };
+    auto mapy2 = [&](double v) { return axisFrac(ay2, v); };
     std::string xfmt, yfmt, lblFont = "\\small", tickFont = "\\footnotesize";
     exStr(o, X_XFMT, xfmt); exStr(o, X_YFMT, yfmt);
     { std::string f; if (exStr(o, X_FONTSIZE, f) && !f.empty()) { lblFont = f; tickFont = f; } }
@@ -577,7 +623,8 @@
     }
     // the first run only counts markers (for reusable forms)
     if (analysis_) {
-      drawSeries(C, mapx, mapy, D, ay, stacked, true);
+      drawSeries(C, mapx, mapy, D, ay, stacked, true, 0);
+      if (hasY2) drawSeries(C, mapx, mapy2, D, ay2, stacked, true, 1);
       return;
     }
     if (axesOn && gridOn) {
@@ -587,7 +634,8 @@
       if (!G.t.empty()) paint(G, gst);
     }
     clipBegin(X0, Y0, X1, Y1);
-    drawSeries(C, mapx, mapy, D, ay, stacked, false);
+    drawSeries(C, mapx, mapy, D, ay, stacked, false, 0);
+    if (hasY2) drawSeries(C, mapx, mapy2, D, ay2, stacked, false, 1);
     clipEnd();
     bb(X0, Y0, 0.5); bb(X1, Y1, 0.5);
     if (axesOn) {
@@ -611,6 +659,24 @@
       };
       for (const Tk& t : xtk) { double f = mapx(t.v); if (!inside(f)) continue; Pt a = D(f, 0); lab(a.x, a.y - tl - 2, t.text, 50, 100, tickFont, 0); }
       for (const Tk& t : ytk) { double f = mapy(t.v); if (!inside(f)) continue; Pt a = D(0, f); lab(a.x - tl - 2.5, a.y, t.text, 100, 50, tickFont, 0); }
+      double y2maxw = 0;
+      if (hasY2) {
+        std::vector<Tk> y2tk;
+        labelTicks(ay2, yfmt, y2tk, false);
+        for (const Tk& t : y2tk) y2maxw = std::max(y2maxw, t.w > 0 ? t.w : 3.0 * (double)t.text.size());
+        Path T2;
+        for (const Tk& t : y2tk) {
+          double f = mapy2(t.v);
+          if (!inside(f)) continue;
+          Pt a = D(1, f);
+          T2.m(a.x, a.y); T2.l(a.x + tl, a.y);
+          lab(a.x + tl + 2.5, a.y, t.text, 0, 50, tickFont, 0);
+        }
+        for (double v : ay2.minor) { double f = mapy2(v); if (!inside(f)) continue; Pt a = D(1, f); T2.m(a.x, a.y); T2.l(a.x + ml, a.y); }
+        if (!T2.t.empty()) paint(T2, axs);
+        std::string y2l;
+        if (exStr(o, X_Y2LABEL, y2l) && !y2l.empty()) { Pt a = D(1, 0.5); lab(a.x + tl + 6 + y2maxw, a.y, y2l, 50, 100, lblFont, 90); }
+      }
       std::string xl, yl, title;
       if (exStr(o, X_XLABEL, xl) && !xl.empty()) { Pt a = D(0.5, 0); lab(a.x, a.y - tl - 5 - xmaxh, xl, 50, 100, lblFont, 0); }
       if (exStr(o, X_YLABEL, yl) && !yl.empty()) { Pt a = D(0, 0.5); lab(a.x - tl - 6 - ymaxw, a.y, yl, 50, 0, lblFont, 90); }
@@ -620,11 +686,12 @@
     if (exFlag(o, X_COLORBAR)) drawColorbar(C, o, X1, Y0, Y1, tickFont, cst);
   }
   template <class MX, class MY, class DD>
-  void drawSeries(ChartCtx& C, MX mapx, MY mapy, DD D, const Axis& ay, bool stacked, bool markersOnly) {
+  void drawSeries(ChartCtx& C, MX mapx, MY mapy, DD D, const Axis& ay, bool stacked, bool markersOnly, int pass) {
     std::vector<double> stackBase;
     int nb = C.nBars;
     double baseY = ay.log ? ay.lo : std::max(ay.lo, std::min(0.0, ay.hi));
     for (const Series& S : C.series) {
+      if (S.y2 != (pass == 1)) continue;
       Color col = S.colorSet ? S.st.stroke : palette(S.cidx);
       double lw = S.st.lw == cur_.lw ? 1.0 : S.st.lw;
       Style ls = S.st;

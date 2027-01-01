@@ -122,6 +122,7 @@
   // Paints a closed shape that is a candidate for a form (translation invariant, no gradient, no arrows).
   void paintShape(Path& P, const Style& st) {
     if (P.t.empty()) return;
+    if (drapeOn_) { drapeCapture(P, st); return; }
     bool doS = st.strokeOn, doF = st.fillOn;
     if (!formsOn_ || !(doS || doF) || st.grad >= 0 || st.arrows || P.x.size() < 4) { if (!analysis_) paint(P, st); return; }
     if (st.fa < 1 || st.sa < 1) { if (!analysis_) paint(P, st); return; }

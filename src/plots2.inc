@@ -465,36 +465,64 @@
     body_ += " cm /" + name + " Do Q\n";
     for (int i = 0; i < 4; i++) { Pt q{o.x + (i & 1 ? ux.x - o.x : 0) + (i & 2 ? uy.x - o.x : 0), o.y + (i & 1 ? ux.y - o.y : 0) + (i & 2 ? uy.y - o.y : 0)}; bb(q.x, q.y, 0); }
   }
-  void drawColorbar(const ChartCtx& C, const OptSet& o, double X1, double Y0, double Y1, const std::string& font, const Style& cst) {
-    const Series* src = nullptr;
-    for (const Series& S : C.series) if (S.cmap >= 0 && S.cbHi > S.cbLo) { src = &S; break; }
-    if (!src) return;
-    const double gap = 10, bw = 9;
+  // the value range a series colours with: heat maps and contours keep theirs; scatter markers coloured by a third list use that list
+  bool seriesColourRange(const Series& S, double& lo, double& hi) const {
+    if (S.cmap < 0) return false;
+    if (S.type == "scatter" && S.hasZ) {
+      lo = 1e300; hi = -1e300;
+      for (double z : S.z) if (fin(z)) { lo = std::min(lo, z); hi = std::max(hi, z); }
+      if (fin(S.vmin)) lo = S.vmin;
+      if (fin(S.vmax)) hi = S.vmax;
+      if (!(lo <= hi)) return false;
+      if (!(hi > lo)) hi = lo + 1;
+      return true;
+    }
+    lo = S.cbLo; hi = S.cbHi;
+    return hi > lo;
+  }
+  // a vertical colour bar with ticks: left edge xl, from y0 to y1, width bw (all in points)
+  void colorbarBox(double xl, double Y0, double Y1, double bw, int cmap, bool rev, double lo, double hi, const std::string& font, const Style& cst, const std::string& title) {
     std::vector<float> v(256);
     for (int i = 0; i < 256; i++) v[(size_t)i] = (float)(255 - i);
-    std::string nameI = emitIndexedImage(v, 1, 256, 0, 255, src->cmap, src->cmapRev, true);
-    placeImageAffine(nameI, Pt{X1 + gap, Y0}, Pt{X1 + gap + bw, Y0}, Pt{X1 + gap, Y1});
+    std::string nameI = emitIndexedImage(v, 1, 256, 0, 255, cmap, rev, true);
+    placeImageAffine(nameI, Pt{xl, Y0}, Pt{xl + bw, Y0}, Pt{xl, Y1});
     Path F;
-    F.m(X1 + gap, Y0); F.l(X1 + gap + bw, Y0); F.l(X1 + gap + bw, Y1); F.l(X1 + gap, Y1); F.z();
+    F.m(xl, Y0); F.l(xl + bw, Y0); F.l(xl + bw, Y1); F.l(xl, Y1); F.z();
     Style fs;
     fs.stroke = cst.colorSet ? cst.stroke : Color{0, 0, 0};
     fs.lw = 0.5;
     paint(F, fs);
     Axis a;
-    makeAxis(a, false, true, src->cbLo, src->cbHi, 5);
+    makeAxis(a, false, true, lo, hi, 5);
     Path T;
     for (double tv : a.major) {
-      double f = (tv - src->cbLo) / (src->cbHi - src->cbLo);
+      double f = (tv - lo) / (hi - lo);
       if (!(f >= -1e-9 && f <= 1 + 1e-9)) continue;
       double y = Y0 + (Y1 - Y0) * f;
-      T.m(X1 + gap + bw, y); T.l(X1 + gap + bw + 2.5, y);
+      T.m(xl + bw, y); T.l(xl + bw + 2.5, y);
       Label L;
-      L.x = X1 + gap + bw + 4; L.y = y; L.fx = 0; L.fy = 50; L.text = tickText(tv, a, ""); L.font = font;
+      L.x = xl + bw + 4; L.y = y; L.fx = 0; L.fy = 50; L.text = tickText(tv, a, ""); L.font = font;
+      double ly = L.y;
       labels_.push_back(std::move(L));
-      bb(L.x, y, 0);
+      bb(xl + bw + 4, ly, 0);
     }
     if (!T.t.empty()) paint(T, fs);
-    (void)o;
+    if (!title.empty()) {
+      Label L;
+      L.x = xl + bw / 2; L.y = Y1 + 5; L.fx = 50; L.fy = 0; L.text = title; L.font = font;
+      double lx = L.x, ly = L.y;
+      labels_.push_back(std::move(L));
+      bb(lx, ly, 0);
+    }
+  }
+  void drawColorbar(const ChartCtx& C, const OptSet& o, double X1, double Y0, double Y1, const std::string& font, const Style& cst) {
+    const Series* src = nullptr;
+    double cbLo = 0, cbHi = 1;
+    for (const Series& S : C.series) if (seriesColourRange(S, cbLo, cbHi)) { src = &S; break; }
+    if (!src) return;
+    std::string cl;
+    exStr(o, X_CLABEL, cl);
+    colorbarBox(X1 + 10, Y0, Y1, 9, src->cmap, src->cmapRev, cbLo, cbHi, font, cst, cl);
   }
 
   // ------------------------------------------------------------- drawing

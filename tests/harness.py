@@ -53,7 +53,8 @@ def parse(data):
         font = data[pos:pos+lf].decode(); pos += lf
         text = data[pos:pos+lt].decode(); pos += lt + 1
         labels.append({"x": float(x[0]), "y": float(x[1]), "fx": int(x[2]), "fy": int(x[3]), "rot": float(x[4]),
-                       "width": float(x[5]), "meas": int(x[6]), "color": col, "font": font, "text": text})
+                       "width": float(x[5]), "meas": int(x[6]), "color": col, "font": font, "text": text,
+                       "hasM": int(x[10]), "m": [float(v) for v in x[11:15]]})
     res = []
     for _ in range(nres):
         e = data.index(b"\n", pos); x = data[pos:e].decode().split(); pos = e + 1

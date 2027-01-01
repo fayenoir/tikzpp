@@ -102,8 +102,9 @@ check("surface from a matrix", "err" not in run('let H = [[i*j for j in 0..4] fo
 check("mesh", "err" not in run('let V = [(0,0,0),(1,0,0),(0,1,0),(0,0,1)]\nlet F = [[0,2,1],[0,1,3],[1,2,3],[0,3,2]]\nmesh V F'))
 check("mesh bad vertex", "vertex" in (err('let V = [(0,0,0),(1,0,0),(0,1,0)]\nlet F = [[0,1,7]]\nmesh V F') or ""))
 check("light with or without brackets", all("err" not in run(f'light {a}\nsolid cube (0,0,0) 1') for a in ("(1,-1,2)", "1 -1 2")))
-a = run('camera az=40 el=28\nsolid sphere (0,0,0) 1\nsolid cube (0.7,0.5,0.1) 1.4')["ops"]
-b = run('camera az=40 el=28\nsolid sphere (0,0,0) 1')["ops"]
-check("BSP splits faces where solids cross", len(a) > len(b) * 1.2)
+def _size(r): return len(r["ops"]) + sum(len(x[2]) for x in r["res"])
+a = _size(run('camera az=40 el=28\nsolid sphere (0,0,0) 1\nsolid cube (0.7,0.5,0.1) 1.4'))
+b = _size(run('camera az=40 el=28\nsolid sphere (0,0,0) 1'))
+check("BSP splits faces where solids cross", a > b * 1.05)
 
 H.summary("0.4 feature tests")

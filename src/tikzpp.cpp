@@ -28,7 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
-#define FD_VERSION "0.4.0"
+#define FD_VERSION "0.4.1"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -63,6 +63,8 @@ struct Label {
   double rot = 0;        // degrees
   double width = 0;      // > 0: typeset in a paragraph box of this width (bp)
   int meas = -1;         // >= 0: index of the measured node box this label belongs to
+  double m[4] = {1, 0, 0, 1};  // linear map applied to the text box (used by draped text)
+  bool hasM = false;
   std::string color, font, text;
 };
 // kinds: 'g' ExtGState, 's' Shading, 'f' form XObject, 'i' image XObject.
@@ -573,6 +575,9 @@ enum { X_R, X_RX, X_RY, X_STEP, X_STEPX, X_STEPY, X_SAMPLES, X_DIST, X_FONT, X_C
        // plots and media (0.4)
        X_LEVELS, X_Y0, X_STEPS, X_COLORBAR, X_LEN, X_ALT,
        X_HIDDEN, X_SHADOW, X_GROUND, X_SPEC, X_EXACT,
+       // 3D scene (0.4.1)
+       X_SHINE, X_RIM, X_FLAT, X_CREASE, X_NORECV, X_NOFLOOR, X_BY, X_NAME, X_INTENSITY, X_POINT, X_ADD, X_SOFT, X_RES,
+       X_STRENGTH, X_GHOST, X_EDGES, X_UNLIT, X_CLABEL, X_OFF, X_ZOFF, X_NOCAST, X_TICKS3, X_ZLABEL, X_Y2, X_Y2LABEL, X_Y2LIM, X_Y2LOG, X_GAPX, X_GAPY,
        X_COUNT };
 struct ExDef { int id; char type; const char* name; };
 // type: n number, f flag, s string (literal or text variable)
@@ -599,7 +604,13 @@ static const ExDef EXD[] = {
     {X_XLIM, 'r', "xlim"}, {X_YLIM, 'r', "ylim"}, {X_ZLIM, 'r', "zlim"}, {X_ITER, 'n', "iter"},
     {X_LEVELS, 'n', "levels"}, {X_Y0, 'n', "y0"}, {X_STEPS, 'n', "steps"}, {X_COLORBAR, 'f', "colorbar"},
     {X_LEN, 'n', "len"}, {X_ALT, 's', "alt"},
-    {X_HIDDEN, 'f', "hidden"}, {X_SHADOW, 'f', "shadow"}, {X_GROUND, 'n', "ground"}, {X_SPEC, 'n', "spec"}, {X_EXACT, 'f', "exact"}};
+    {X_HIDDEN, 'f', "hidden"}, {X_SHADOW, 'f', "shadow"}, {X_GROUND, 'n', "ground"}, {X_SPEC, 'n', "spec"}, {X_EXACT, 'f', "exact"},
+    {X_SHINE, 'n', "shine"}, {X_RIM, 'n', "rim"}, {X_FLAT, 'f', "flat"}, {X_CREASE, 'n', "crease"}, {X_NORECV, 'f', "noreceive"},
+    {X_NOFLOOR, 'f', "nofloor"}, {X_BY, 's', "by"}, {X_NAME, 's', "name"}, {X_INTENSITY, 'n', "intensity"}, {X_POINT, 'f', "point"},
+    {X_ADD, 'f', "add"}, {X_SOFT, 'n', "soft"}, {X_RES, 'n', "res"}, {X_STRENGTH, 'n', "strength"}, {X_GHOST, 'f', "ghost"},
+    {X_EDGES, 'f', "edges"}, {X_UNLIT, 'f', "unlit"}, {X_CLABEL, 's', "clabel"}, {X_OFF, 'f', "off"}, {X_ZOFF, 'n', "lift"},
+    {X_NOCAST, 'f', "nocast"}, {X_TICKS3, 'n', "ticks"}, {X_ZLABEL, 's', "zlabel"},
+    {X_Y2, 'f', "y2"}, {X_Y2LABEL, 's', "y2label"}, {X_Y2LIM, 'r', "y2lim"}, {X_Y2LOG, 'f', "y2log"}, {X_GAPX, 'n', "gapx"}, {X_GAPY, 'n', "gapy"}};
 struct TPart {
   std::string lit;
   bool isExpr = false;
@@ -623,7 +634,9 @@ enum SK : uint8_t {
   SK_NODE, SK_CHART, SK_SERIES, SK_IMAGE, SK_CAMERA, SK_LIGHT, SK_SURFACE, SK_SOLID, SK_PARAM3, SK_AXES3,
   // procedures with a call stack, element assignment
   SK_CALL, SK_RETURN, SK_SETELEM, SK_PUSH,
-  SK_PICTURE, SK_ALT, SK_MESH
+  SK_PICTURE, SK_ALT, SK_MESH,
+  // 0.4.1 3D
+  SK_DRAPE, SK_AMBIENT, SK_FOG, SK_SHADOWS, SK_COLORBAR, SK_LAYOUT
 };
 struct Stmt {
   uint8_t k = SK_NOP;
@@ -815,7 +828,7 @@ class Engine {
         "text", "grid", "axes", "plot", "param", "let", "def", "style", "set", "with", "unit", "size", "view",
         "margin", "precision", "repeat", "for", "if", "else", "move", "turn", "zoom", "clip", "include", "default",
         "print", "proc", "while", "break", "continue", "node", "chart", "image", "camera", "light", "surface", "mesh",
-        "solid", "param3", "axes3", "seed", "tikzpp", "end", "return", "push", "picture", "alt", "step", "graph"};
+        "solid", "param3", "axes3", "seed", "tikzpp", "end", "return", "push", "picture", "alt", "step", "graph", "ambient", "fog", "shadows", "drape", "colorbar", "layout"};
     return c.count(n) > 0;
   }
   bool atExpr() const {
@@ -1456,7 +1469,7 @@ class Engine {
   }
 
   // ------------------------------------------------------------- options
-  typedef std::bitset<128> Mask;
+  typedef std::bitset<192> Mask;
   static_assert(X_COUNT <= 128, "too many options for the option mask");
   static Mask bit(int id) { Mask m; m.set((size_t)id); return m; }
   Template strTemplate(int line) {  // a "string" or the name of a text variable
@@ -1660,7 +1673,7 @@ class Engine {
       if (s.pts.empty()) perr("'" + cmd + "' needs points like (0,0) (1,1)");
       if (connArrow_) { StyleOp op; op.key = K_ARROWS; op.iv = connArrow_; s.opt.ops.push_back(std::move(op)); connArrow_ = 0; }
       for (const PtItem& pi : s.pts) if (pi.kind == 3) s.hasNodes = true;
-      Mask al = cmd == "line" || cmd == "path" ? (bit(X_CLOSE) | lineExtraMask()) : cmd == "spline" ? (bit(X_CLOSED) | bit(X_TENSION)) : Mask();
+      Mask al = cmd == "line" || cmd == "path" ? (bit(X_CLOSE) | bit(X_GHOST) | lineExtraMask()) : cmd == "spline" ? (bit(X_CLOSED) | bit(X_TENSION)) : Mask();
       parseOpts(s.opt, al);
     } else if (cmd == "rect") {
       markEligible();
@@ -1788,7 +1801,7 @@ class Engine {
       s.k = SK_DOT;
       parsePts(s.pts);
       if (s.pts.empty()) perr("'dot' needs a point");
-      parseOpts(s.opt, bit(X_R));
+      parseOpts(s.opt, bit(X_R) | bit(X_GHOST));
     } else if (cmd == "text") {
       s.k = SK_TEXT;
       parsePts(s.pts);
@@ -1881,9 +1894,15 @@ class Engine {
       parseNodeStmt(s);
     } else if (cmd == "chart") {
       parseChart(s);
+    } else if (cmd == "layout") {  // layout rows cols (x,y) W H [gapx= gapy=]: a grid of cells for "chart cell r c"
+      s.k = SK_LAYOUT;
+      s.num.push_back(expr()); s.num.push_back(expr());
+      s.pts.push_back(parsePt());
+      s.num.push_back(expr()); s.num.push_back(expr());
+      parseOpts(s.opt, bit(X_GAPX) | bit(X_GAPY));
     } else if (cmd == "image") {
       parseImage(s);
-    } else if (cmd == "camera" || cmd == "light" || cmd == "surface" || cmd == "mesh" || cmd == "solid" || cmd == "param3" || cmd == "axes3") {
+    } else if (cmd == "camera" || cmd == "light" || cmd == "surface" || cmd == "mesh" || cmd == "solid" || cmd == "param3" || cmd == "axes3" || cmd == "ambient" || cmd == "fog" || cmd == "shadows" || cmd == "drape" || cmd == "colorbar") {
       parse3d(cmd, s);
     } else if (cmd == "style") {
       std::string name = ident();
@@ -2693,6 +2712,7 @@ class Engine {
   }
   void paint(Path& P, const Style& st) {
     if (P.t.empty()) return;
+    if (drapeOn_) { drapeCapture(P, st); return; }
     bool doS = st.strokeOn, doF = st.fillOn, doG = st.grad >= 0;
     if (!doS && !doF && !doG) return;
     for (double v : P.x) if (!fin(v) || std::fabs(v) > 1e7) { skipped_++; return; }
@@ -2933,6 +2953,7 @@ class Engine {
   void addLabel(Pt bp, const std::string& text, const Style& st, int fx, int fy, double dx, double dy,
                 const std::string& font, double rot) {
     if (!fin(bp.x) || !fin(bp.y)) { skipped_++; return; }
+    if (drapeOn_) { drapeLabel(bp, text, st, fx, fy, dx, dy, font, rot); return; }
     Label L;
     L.x = bp.x + dx; L.y = bp.y + dy; L.fx = fx; L.fy = fy; L.text = text; L.font = font; L.rot = rot;
     if (st.colorSet) L.color = rgbStr(st.stroke);
@@ -2942,15 +2963,16 @@ class Engine {
   static bool analysisSkippable(int k) {
     switch (k) {
       case SK_LINE: case SK_POLY: case SK_SPLINE: case SK_ARC: case SK_BEZIER: case SK_PLOT: case SK_PARAM: case SK_GRID:
-      case SK_AXES: case SK_TEXT: case SK_PICTURE: case SK_ALT: case SK_IMAGE: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3: return true;
+      case SK_AXES: case SK_TEXT: case SK_PICTURE: case SK_ALT: case SK_IMAGE: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3: case SK_DRAPE: case SK_COLORBAR: return true;
       default: return false;
     }
   }
   void exec(const Stmt& s) {
     tickWork(1);
     curLine_ = s.line;
-    if (!scene_.empty() && !is3dKind(s.k) && s.k != SK_CAMERA && s.k != SK_LIGHT) flushScene();  // 3D faces keep their place among 2D statements
+    if (!drapeOn_ && sceneBusy() && !keepsScene(s)) flushScene();  // 3D objects keep their place among 2D statements
     if (analysis_ && !usesRand_ && analysisSkippable(s.k)) return;
+    if ((s.k == SK_LINE || s.k == SK_POLY || s.k == SK_SPLINE || s.k == SK_DOT || s.k == SK_TEXT) && !s.hasNodes && ptsHave3(s.pts)) { exec3dShape(s); return; }
     switch (s.k) {
       case SK_NOP: break;
       case SK_LINE: case SK_POLY: case SK_SPLINE: case SK_RECT: case SK_CIRCLE: case SK_ELLIPSE: case SK_ARC:
@@ -2988,9 +3010,11 @@ class Engine {
       case SK_CALL: case SK_RETURN: case SK_SETELEM: case SK_PUSH: execLang2(s); break;
       case SK_NODE: execNode(s); break;
       case SK_CHART: execChart(s); break;
+      case SK_LAYOUT: execLayout(s); break;
       case SK_SERIES: execSeries(s); break;
       case SK_IMAGE: execImage(s); break;
-      case SK_CAMERA: case SK_LIGHT: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3: exec3d(s); break;
+      case SK_CAMERA: case SK_LIGHT: case SK_SURFACE: case SK_MESH: case SK_SOLID: case SK_PARAM3: case SK_AXES3:
+      case SK_DRAPE: case SK_AMBIENT: case SK_FOG: case SK_SHADOWS: case SK_COLORBAR: exec3d(s); break;
       case SK_TEXT: {
         evalPts(s.pts, pts_);
         if (pts_.empty()) break;
@@ -3232,6 +3256,8 @@ class Engine {
 #include "graph.inc"
 #include "solid3d.inc"
 #include "scene3.inc"
+#include "render3.inc"
+#include "drape.inc"
 
   Result finish() {
     flushBatch();
@@ -3404,8 +3430,9 @@ static std::string serialize(const Result& r) {
   o += r.print;
   o += '\n';
   for (const Label& l : r.labels) {
-    snprintf(b, sizeof b, "%.3f %.3f %d %d %.3f %.3f %d %llu %llu %llu\n", l.x, l.y, l.fx, l.fy, l.rot, l.width, l.meas,
-             (unsigned long long)l.color.size(), (unsigned long long)l.font.size(), (unsigned long long)l.text.size());
+    snprintf(b, sizeof b, "%.3f %.3f %d %d %.3f %.3f %d %llu %llu %llu %d %.6f %.6f %.6f %.6f\n", l.x, l.y, l.fx, l.fy, l.rot, l.width, l.meas,
+             (unsigned long long)l.color.size(), (unsigned long long)l.font.size(), (unsigned long long)l.text.size(),
+             l.hasM ? 1 : 0, l.m[0], l.m[1], l.m[2], l.m[3]);
     o += b;
     o += l.color;
     o += l.font;
